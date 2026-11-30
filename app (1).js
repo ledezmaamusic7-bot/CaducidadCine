@@ -1,0 +1,845 @@
+import * as L from './logic.js';
+import { parsearReporteVista, UBICACIONES_CONOCIDAS } from './parser.js';
+import { leerPDF } from './pdfreader.js';
+import { crearStore } from './db.js';
+import { nombreSucursal } from './firebase-config.js';
+
+// ------------------------------------------------------------ utilidades
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = (s) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+
+let store;
+let D; // datos en vivo
+const E = {
+  vista: 'inicio',
+  ubic: 'TODAS',
+  nivel: null,
+  buscar: '',
+  buscarProd: '',
+  soloCaducan: true,
+  tipoMov: '',
+  importacion: null,
+  agregar: { codigo: '', ubicacion: 'PUNTOVENTA' },
+};
+
+function toast(msg, tipo = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${tipo}`;
+  t.textContent = msg;
+  const cont = $('#toasts');
+  while (cont.children.length >= 2) cont.firstElementChild.remove();
+  cont.appendChild(t);
+  setTimeout(() => t.classList.add('fuera'), 3200);
+  setTimeout(() => t.remove(), 3700);
+}
+
+function dialogo(html) {
+  const d = $('#dlg');
+  $('#dlg-body').innerHTML = html;
+  if (!d.open) d.showModal();
+  $('#dlg-body input:not([type=hidden]), #dlg-body select')?.focus?.();
+}
+const cerrarDialogo = () => $('#dlg').close();
+
+async function guardar(ops, ok = 'Guardado') {
+  try {
+    const r = await store.ejecutar(ops);
+    toast(r.pendiente ? `${ok} (sin conexión: se sincroniza al volver la señal)` : ok, 'ok');
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast(`No se pudo guardar: ${e.message || e}`, 'error');
+    return false;
+  }
+}
+
+// ------------------------------------------------------------ datos derivados
+function ubicaciones() {
+  const lista = [...L.UBICACIONES_BASE];
+  const extra = new Set();
+  D.stock.forEach((s) => Number(s.saldo) >= L.RESIDUO && extra.add(s.ubicacion));
+  D.lotes.forEach((l) => extra.add(l.ubicacion));
+  for (const id of extra) {
+    if (lista.some((u) => u.id === id)) continue;
+    const c = Object.values(UBICACIONES_CONOCIDAS).find((u) => u.id === id);
+    lista.push(c ? { id, nombre: c.nombre, corto: c.corto } : { id, nombre: id, corto: id });
+  }
+  return lista;
+}
+const nomUbic = (id) => L.nombreUbicacion(id, ubicaciones());
+const cortoUbic = (id) => ubicaciones().find((u) => u.id === id)?.corto || id;
+
+function items() {
+  const hoy = new Date();
+  const prods = D.productos;
+  const lista = D.lotes.map((l) => ({ lote: l, producto: prods[l.codigo], estado: L.estadoLote(l, prods[l.codigo], hoy) }));
+  lista.sort((a, b) => (a.estado.dias - b.estado.dias) || String(a.lote.creadoEn).localeCompare(String(b.lote.creadoEn)));
+  // Posición PEPS dentro de cada producto + ubicación
+  const cuenta = new Map();
+  for (const i of lista) {
+    const k = `${i.lote.codigo}|${i.lote.ubicacion}`;
+    const n = (cuenta.get(k) || 0) + 1;
+    cuenta.set(k, n);
+    i.peps = n;
+  }
+  for (const i of lista) i.totalPeps = cuenta.get(`${i.lote.codigo}|${i.lote.ubicacion}`);
+  return lista;
+}
+
+const pendientes = () => L.calcularPendientes(D.stock, D.lotes, D.productos);
+const stockDe = (codigo, ubic) => D.stock.find((s) => s.codigo === codigo && s.ubicacion === ubic);
+
+// Cuánto se puede registrar todavía con fecha: lo que marca Vista menos lo ya registrado.
+// null = no hay dato de Vista para ese producto/ubicación (producto manual), sin límite.
+function disponible(codigo, ubic, excluirLoteId = null) {
+  const s = stockDe(codigo, ubic);
+  if (!s) return null;
+  const reg = D.lotes
+    .filter((l) => l.codigo === codigo && l.ubicacion === ubic && l.id !== excluirLoteId)
+    .reduce((a, l) => a + Number(l.cantidad), 0);
+  return L.r4(Math.max(0, Number(s.saldo) - reg));
+}
+
+function mensajeExceso(disp, uom, ubic) {
+  return disp <= L.EPS
+    ? `Ya está registrado todo lo que marca Vista en ${nomUbic(ubic)}. Si llegó mercancía nueva, importa el reporte más reciente.`
+    : `Solo puedes registrar hasta ${L.formatoCantidad(disp, uom)} en ${nomUbic(ubic)} (lo que marca Vista menos lo que ya tiene fecha).`;
+}
+const filtrarUbic = (arr, f) => (E.ubic === 'TODAS' ? arr : arr.filter((x) => f(x) === E.ubic));
+
+// ------------------------------------------------------------ componentes
+function chipsUbic(conTodas = true) {
+  const us = ubicaciones();
+  const op = conTodas ? [{ id: 'TODAS', corto: 'Todas' }, ...us] : us;
+  return `<div class="chips">${op.map((u) => `<button class="chip ${E.ubic === u.id ? 'activo' : ''}" data-accion="ubic" data-id="${esc(u.id)}">${esc(u.corto)}</button>`).join('')}</div>`;
+}
+
+function tarjetaLote(i) {
+  const { lote: l, producto: p, estado: e } = i;
+  const dias = e.dias < 0 ? `<b>${-e.dias}</b><small>días vencido</small>` : e.dias === 0 ? '<b>HOY</b><small>vence</small>' : `<b>${e.dias}</b><small>${e.dias === 1 ? 'día' : 'días'}</small>`;
+  const primero = i.totalPeps > 1 && i.peps === 1 ? '<span class="peps">Usar primero</span>' : i.totalPeps > 1 ? `<span class="peps gris">PEPS ${i.peps}/${i.totalPeps}</span>` : '';
+  return `<article class="lote n-${e.nivel}" data-accion="lote" data-id="${esc(l.id)}" tabindex="0">
+    <div class="lote-dias">${dias}</div>
+    <div class="lote-info">
+      <h4>${esc(p?.nombre || l.nombre || l.codigo)}</h4>
+      <p>${esc(L.formatoCantidad(l.cantidad, p?.uom))} · ${esc(cortoUbic(l.ubicacion))} · <span class="mono">${esc(l.codigo)}</span></p>
+      <p class="sub">Cad. ${esc(L.formatoFecha(l.caducidad))}${l.abiertoEl ? ` · abierto ${esc(L.formatoFecha(l.abiertoEl))}${e.porApertura ? ` → usar antes del ${esc(L.formatoFecha(e.fecha))}` : ''}` : ''}</p>
+    </div>
+    ${primero}
+  </article>`;
+}
+
+// ------------------------------------------------------------ vista: INICIO
+function vInicio() {
+  return `
+  <section class="encabezado-vista">
+    <h2>Caducidades</h2>
+    <button class="btn sec" data-accion="compartir">Compartir resumen</button>
+  </section>
+  ${chipsUbic()}
+  <div id="kpis"></div>
+  <div class="buscador"><input type="search" id="buscar" placeholder="Buscar producto o código…" value="${esc(E.buscar)}" autocomplete="off"></div>
+  <div id="lista"></div>`;
+}
+
+function refrescarInicio() {
+  const todos = filtrarUbic(items(), (i) => i.lote.ubicacion);
+  const pend = filtrarUbic(pendientes(), (p) => p.ubicacion);
+  const n = (nv) => todos.filter((i) => i.estado.nivel === nv);
+  const importe = (arr) => arr.reduce((a, i) => a + Number(i.lote.cantidad) * (i.producto?.costo || 0), 0);
+  const v = n('vencido');
+  const u = n('urgente');
+  const a = n('alerta');
+  const kpi = (nivel, titulo, arr, extra = '') => `<button class="kpi k-${nivel} ${E.nivel === nivel ? 'activo' : ''}" data-accion="nivel" data-nivel="${nivel}">
+      <span class="kpi-n">${arr.length}</span><span class="kpi-t">${titulo}</span>${extra}</button>`;
+  $('#kpis').innerHTML = `<div class="kpis">
+    ${kpi('vencido', 'Vencidos', v, v.length ? `<span class="kpi-x">${L.formatoDinero(importe(v))}</span>` : '')}
+    ${kpi('urgente', 'Vencen en ≤3 días', u)}
+    ${kpi('alerta', 'En alerta', a)}
+    <button class="kpi k-pend" data-accion="ir" data-vista="agregar"><span class="kpi-n">${pend.length}</span><span class="kpi-t">Sin fecha registrada</span></button>
+  </div>`;
+
+  let lista = todos;
+  if (E.nivel) lista = lista.filter((i) => i.estado.nivel === E.nivel);
+  if (E.buscar) {
+    const q = norm(E.buscar);
+    lista = lista.filter((i) => norm(`${i.producto?.nombre || i.lote.nombre} ${i.lote.codigo}`).includes(q));
+  }
+  if (!D.listo) { $('#lista').innerHTML = '<p class="vacio">Cargando…</p>'; return; }
+  if (!D.lotes.length) {
+    $('#lista').innerHTML = `<div class="vacio grande"><p>Todavía no hay lotes con fecha.</p>
+      <p>1) Importa el reporte de Vista &nbsp;·&nbsp; 2) Registra las fechas de lo pendiente.</p>
+      <button class="btn" data-accion="ir" data-vista="importar">Importar reporte PDF</button></div>`;
+    return;
+  }
+  if (!lista.length) { $('#lista').innerHTML = '<p class="vacio">Nada que mostrar con estos filtros.</p>'; return; }
+  const grupos = ['vencido', 'urgente', 'alerta', 'ok'];
+  $('#lista').innerHTML = grupos.map((g) => {
+    const gi = lista.filter((i) => i.estado.nivel === g);
+    if (!gi.length) return '';
+    const max = g === 'ok' && !E.buscar && !E.nivel ? 60 : 1000;
+    return `<h3 class="grupo g-${g}">${L.NIVELES[g].etiqueta} <span>${gi.length}</span></h3>
+      <div class="lotes">${gi.slice(0, max).map(tarjetaLote).join('')}</div>
+      ${gi.length > max ? `<p class="vacio">…y ${gi.length - max} más. Usa el buscador o los filtros.</p>` : ''}`;
+  }).join('');
+}
+
+// ------------------------------------------------------------ vista: AGREGAR
+function vAgregar() {
+  const us = ubicaciones();
+  return `
+  <section class="encabezado-vista"><h2>Registrar lote</h2></section>
+  <form id="form-lote" class="tarjeta form" autocomplete="off">
+    <label>Producto
+      <input id="f-prod" list="dl-prod" placeholder="Escribe nombre o código" required value="${esc(E.agregar.codigo ? etiquetaProd(D.productos[E.agregar.codigo]) : '')}">
+      <datalist id="dl-prod"></datalist>
+    </label>
+    <div id="info-prod" class="info"></div>
+    <div class="fila">
+      <label>Ubicación
+        <select id="f-ubic">${us.map((u) => `<option value="${esc(u.id)}" ${u.id === E.agregar.ubicacion ? 'selected' : ''}>${esc(u.nombre)}</option>`).join('')}</select>
+      </label>
+      <label>Caducidad
+        <input id="f-cad" type="date" required>
+      </label>
+    </div>
+    <div class="fila">
+      <label>Cantidad
+        <input id="f-cant" type="number" step="any" min="0" inputmode="decimal" required>
+      </label>
+      <label>Unidad
+        <select id="f-unidad"></select>
+      </label>
+    </div>
+    <label>Nota (opcional)
+      <input id="f-nota" placeholder="Ej. lote del proveedor, caja abierta…">
+    </label>
+    <button class="btn grande" type="submit">Guardar lote</button>
+  </form>
+  <section class="encabezado-vista"><h3>Pendientes de fecha</h3></section>
+  <p class="ayuda">Lo que Vista marca en existencia y todavía no tiene fecha registrada. Toca uno para llenarlo.</p>
+  ${chipsUbic()}
+  <div id="pendientes"></div>`;
+}
+
+const etiquetaProd = (p) => (p ? `${p.codigo} · ${p.nombre}` : '');
+function prodDesdeTexto(txt) {
+  const t = String(txt || '').trim();
+  if (!t) return null;
+  const cod = t.split(' · ')[0].trim();
+  if (D.productos[cod]) return D.productos[cod];
+  const q = norm(t);
+  const lista = Object.values(D.productos);
+  return lista.find((p) => norm(p.nombre) === q) || lista.find((p) => p.codigo === t) || null;
+}
+
+function refrescarAgregar() {
+  const prods = Object.values(D.productos).sort((a, b) => (b.controlaCaducidad ? 1 : 0) - (a.controlaCaducidad ? 1 : 0) || a.nombre.localeCompare(b.nombre));
+  $('#dl-prod').innerHTML = prods.map((p) => `<option value="${esc(etiquetaProd(p))}"></option>`).join('');
+  actualizarInfoProd();
+  const pend = filtrarUbic(pendientes(), (p) => p.ubicacion);
+  $('#pendientes').innerHTML = !pend.length
+    ? `<p class="vacio">${D.stock.length ? '¡Todo lo que marca Vista ya tiene fecha! 🎉' : 'Importa el reporte de Vista para ver qué falta.'}</p>`
+    : `<div class="pend">${pend.map((p) => `<button class="pend-item" data-accion="prefill" data-codigo="${esc(p.codigo)}" data-ubic="${esc(p.ubicacion)}" data-cant="${p.faltan}">
+        <span><b>${esc(p.nombre)}</b><small>${esc(cortoUbic(p.ubicacion))} · <span class="mono">${esc(p.codigo)}</span></small></span>
+        <span class="pend-n">faltan ${esc(L.formatoCantidad(p.faltan, p.uom))}<small>de ${esc(L.formatoCantidad(p.saldo, p.uom))}</small></span>
+      </button>`).join('')}</div>`;
+}
+
+function actualizarInfoProd() {
+  const p = prodDesdeTexto($('#f-prod')?.value);
+  const box = $('#info-prod');
+  const uni = $('#f-unidad');
+  if (!box) return;
+  if (!p) {
+    box.innerHTML = '';
+    uni.innerHTML = '<option value="1">—</option>';
+    return;
+  }
+  E.agregar.codigo = p.codigo;
+  const anterior = uni.value;
+  uni.innerHTML = `<option value="1">${esc(p.uom || 'pza')}</option>${p.presentacionFactor > 0 ? `<option value="${p.presentacionFactor}">${esc(p.presentacionNombre || 'presentación')} (${esc(L.formatoCantidad(p.presentacionFactor, p.uom))})</option>` : ''}`;
+  if ([...uni.options].some((o) => o.value === anterior)) uni.value = anterior;
+  const ubic = $('#f-ubic').value;
+  const s = stockDe(p.codigo, ubic);
+  const reg = D.lotes.filter((l) => l.codigo === p.codigo && l.ubicacion === ubic).reduce((a, l) => a + Number(l.cantidad), 0);
+  const disp = disponible(p.codigo, ubic);
+  box.innerHTML = `<span class="mono">${esc(p.codigo)}</span> · ${esc(p.categoria || 'Sin categoría')}
+    ${s ? ` · Vista: <b>${esc(L.formatoCantidad(s.saldo, p.uom))}</b> · con fecha: <b>${esc(L.formatoCantidad(reg, p.uom))}</b> · <span class="${disp > L.EPS ? '' : 'aviso'}">puedes registrar: <b>${esc(L.formatoCantidad(disp, p.uom))}</b></span>` : ''}
+    ${p.controlaCaducidad ? '' : ' · <span class="aviso">Este producto está marcado como “no caduca”.</span>'}`;
+}
+
+async function guardarLote(ev) {
+  ev.preventDefault();
+  const p = prodDesdeTexto($('#f-prod').value);
+  if (!p) return toast('Elige un producto de la lista (o créalo en Productos).', 'error');
+  const factor = Number($('#f-unidad').value) || 1;
+  const cantidad = L.r4(Number($('#f-cant').value) * factor);
+  const caducidad = $('#f-cad').value;
+  const ubicacion = $('#f-ubic').value;
+  if (!(cantidad > 0)) return toast('Escribe una cantidad mayor a 0.', 'error');
+  if (!caducidad) return toast('Falta la fecha de caducidad.', 'error');
+  const disp = disponible(p.codigo, ubicacion);
+  if (disp !== null && cantidad > disp + L.EPS) return toast(mensajeExceso(disp, p.uom, ubicacion), 'error');
+  const ok = await guardar(L.opsAltaLote({ producto: p, ubicacion, cantidad, caducidad, nota: $('#f-nota').value.trim() }, store.usuario.nombre), 'Lote guardado');
+  if (!ok) return;
+  if (L.diasHasta(caducidad) < 0) toast('Ojo: esa fecha ya pasó, el lote aparece como vencido.', 'error');
+  E.agregar.ubicacion = ubicacion;
+  $('#f-cant').value = '';
+  $('#f-cad').value = '';
+  $('#f-nota').value = '';
+  $('#f-cant').focus();
+}
+
+// ------------------------------------------------------------ vista: PRODUCTOS
+function vProductos() {
+  return `
+  <section class="encabezado-vista"><h2>Productos</h2><button class="btn sec" data-accion="nuevo-producto">+ Producto manual</button></section>
+  <div class="buscador fila-centro">
+    <input type="search" id="buscar-prod" placeholder="Buscar producto, código o categoría…" value="${esc(E.buscarProd)}" autocomplete="off">
+    <label class="switch"><input type="checkbox" id="solo-caducan" ${E.soloCaducan ? 'checked' : ''}> Solo los que caducan</label>
+  </div>
+  <div id="lista-prod"></div>`;
+}
+
+function refrescarProductos() {
+  let lista = Object.values(D.productos);
+  if (E.soloCaducan) lista = lista.filter((p) => p.controlaCaducidad);
+  if (E.buscarProd) {
+    const q = norm(E.buscarProd);
+    lista = lista.filter((p) => norm(`${p.nombre} ${p.codigo} ${p.categoria}`).includes(q));
+  }
+  lista.sort((a, b) => String(a.categoria).localeCompare(String(b.categoria)) || a.nombre.localeCompare(b.nombre));
+  if (!lista.length) {
+    $('#lista-prod').innerHTML = `<p class="vacio">${Object.keys(D.productos).length ? 'Sin resultados.' : 'Aún no hay productos. Importa el reporte de Vista o agrega uno manual.'}</p>`;
+    return;
+  }
+  const us = ubicaciones();
+  let cat = null;
+  $('#lista-prod').innerHTML = lista.map((p) => {
+    const cab = p.categoria !== cat ? `<h3 class="grupo">${esc(p.categoria || 'Sin categoría')}</h3>` : '';
+    cat = p.categoria;
+    const chips = us.map((u) => {
+      const s = stockDe(p.codigo, u.id);
+      const reg = D.lotes.filter((l) => l.codigo === p.codigo && l.ubicacion === u.id).reduce((a, l) => a + Number(l.cantidad), 0);
+      if (!(s && Number(s.saldo) >= L.RESIDUO) && !reg) return '';
+      const falta = p.controlaCaducidad && s && Number(s.saldo) - reg > L.EPS;
+      return `<span class="mini ${falta ? 'falta' : ''}" title="Vista / con fecha">${esc(u.corto)}: ${esc(L.formatoCantidad(s?.saldo || 0))}${p.controlaCaducidad ? ` / ${esc(L.formatoCantidad(reg))}` : ''}</span>`;
+    }).join('');
+    return `${cab}<button class="prod" data-accion="producto" data-codigo="${esc(p.codigo)}">
+      <span class="prod-n"><b>${esc(p.nombre)}</b><small><span class="mono">${esc(p.codigo)}</span> · ${esc(p.uom || '')} ${p.controlaCaducidad ? `· alerta ${p.diasAlerta ?? 7} días` : '· no caduca'}</small></span>
+      <span class="prod-s">${chips}</span>
+    </button>`;
+  }).join('');
+}
+
+const UOMS = ['PZA', 'GRS', 'KGS', 'LTS', 'MIL', 'ONZ', 'CAJA'];
+function dialogoProducto(codigo) {
+  const p = codigo ? D.productos[codigo] : { codigo: '', nombre: '', uom: 'PZA', categoria: '', controlaCaducidad: true, diasAlerta: 30 };
+  if (!p) return;
+  const nuevo = !codigo;
+  const lotes = L.ordenarPEPS(D.lotes.filter((l) => l.codigo === p.codigo), D.productos);
+  const porUbic = ubicaciones().map((u) => {
+    const ls = lotes.filter((l) => l.ubicacion === u.id);
+    const s = stockDe(p.codigo, u.id);
+    if (!ls.length && !(s && Number(s.saldo) >= L.RESIDUO)) return '';
+    return `<div class="peps-ubic"><h5>${esc(u.nombre)} ${s ? `<small>Vista: ${esc(L.formatoCantidad(s.saldo, p.uom))}</small>` : ''}</h5>
+      ${ls.length ? `<ol>${ls.map((l) => {
+        const e = L.estadoLote(l, p);
+        return `<li class="n-${e.nivel}"><span>${esc(L.formatoCantidad(l.cantidad, p.uom))}</span><span>${esc(L.formatoFecha(e.fecha))}</span><span>${esc(L.textoDias(e.dias))}</span></li>`;
+      }).join('')}</ol>` : '<p class="ayuda">Sin lotes con fecha.</p>'}</div>`;
+  }).join('');
+  dialogo(`
+    <h3>${nuevo ? 'Nuevo producto' : esc(p.nombre)}</h3>
+    <form id="form-prod" class="form" data-codigo="${esc(p.codigo)}">
+      ${nuevo ? `
+      <label>Nombre<input id="p-nombre" required></label>
+      <div class="fila">
+        <label>Código (opcional)<input id="p-codigo" placeholder="El de Vista, si lo tiene"></label>
+        <label>Unidad<select id="p-uom">${UOMS.map((u) => `<option>${u}</option>`).join('')}</select></label>
+      </div>
+      <label>Categoría<input id="p-cat" placeholder="Ej. DUL / VITRINA"></label>` : `<p class="ayuda"><span class="mono">${esc(p.codigo)}</span> · ${esc(p.categoria || '')} · ${esc(p.uom || '')}${p.costo ? ` · costo ${esc(L.formatoDinero(p.costo))}` : ''}</p>`}
+      <label class="switch"><input type="checkbox" id="p-controla" ${p.controlaCaducidad ? 'checked' : ''}> Controlar caducidad de este producto</label>
+      <div class="fila">
+        <label>Avisar con (días antes)<input id="p-alerta" type="number" min="0" step="1" value="${esc(p.diasAlerta ?? 7)}"></label>
+        <label>Vida ya abierto (días)<input id="p-abierto" type="number" min="0" step="1" value="${esc(p.vidaAbiertoDias || '')}" placeholder="Vacío = no aplica"></label>
+      </div>
+      <div class="fila">
+        <label>Presentación (opcional)<input id="p-pres" value="${esc(p.presentacionNombre || '')}" placeholder="Ej. caja, bolsa, galón"></label>
+        <label>¿Cuánto trae? (en ${esc(p.uom || 'unidad')})<input id="p-factor" type="number" step="any" min="0" value="${esc(p.presentacionFactor || '')}"></label>
+      </div>
+      <p class="ayuda">La presentación sirve para capturar “2 cajas” en lugar de “13,440 GRS”.</p>
+      ${nuevo ? '' : `<h4>Orden PEPS</h4>${porUbic || '<p class="ayuda">Sin existencias.</p>'}`}
+      <div class="acciones">
+        <button type="button" class="btn sec" data-accion="cerrar">Cerrar</button>
+        ${nuevo ? '' : `<button type="button" class="btn sec" data-accion="lote-de" data-codigo="${esc(p.codigo)}">+ Lote</button>`}
+        <button type="submit" class="btn">Guardar</button>
+      </div>
+    </form>`);
+}
+
+async function guardarProducto(form) {
+  const codigo = form.dataset.codigo;
+  const datos = {
+    controlaCaducidad: $('#p-controla').checked,
+    diasAlerta: Math.max(0, parseInt($('#p-alerta').value, 10) || 0),
+    vidaAbiertoDias: Math.max(0, parseInt($('#p-abierto').value, 10) || 0),
+    presentacionNombre: $('#p-pres').value.trim(),
+    presentacionFactor: Math.max(0, Number($('#p-factor').value) || 0),
+  };
+  if (!codigo) {
+    const cod = $('#p-codigo').value.trim();
+    if (cod && D.productos[cod]) return toast('Ya existe un producto con ese código.', 'error');
+    Object.assign(datos, { nombre: $('#p-nombre').value.trim(), codigo: cod, uom: $('#p-uom').value, categoria: $('#p-cat').value.trim().toUpperCase(), manual: true });
+    if (!datos.nombre) return toast('Falta el nombre.', 'error');
+  } else datos.codigo = codigo;
+  if (await guardar(L.opsProducto(datos), 'Producto guardado')) cerrarDialogo();
+}
+
+// ------------------------------------------------------------ diálogo de LOTE
+function dialogoLote(id) {
+  const l = D.lotes.find((x) => x.id === id);
+  if (!l) return toast('Ese lote ya no existe.', 'error');
+  const p = D.productos[l.codigo] || {};
+  const e = L.estadoLote(l, p);
+  const hermanos = L.ordenarPEPS(D.lotes.filter((x) => x.codigo === l.codigo && x.ubicacion === l.ubicacion), D.productos);
+  const pos = hermanos.findIndex((x) => x.id === l.id) + 1;
+  dialogo(`
+    <h3>${esc(p.nombre || l.nombre)}</h3>
+    <div class="detalle n-${e.nivel}">
+      <p class="grande-n">${esc(L.textoDias(e.dias))}</p>
+      <dl>
+        <dt>Cantidad</dt><dd>${esc(L.formatoCantidad(l.cantidad, p.uom))}</dd>
+        <dt>Ubicación</dt><dd>${esc(nomUbic(l.ubicacion))}</dd>
+        <dt>Caducidad</dt><dd>${esc(L.formatoFecha(l.caducidad))}</dd>
+        ${l.abiertoEl ? `<dt>Abierto</dt><dd>${esc(L.formatoFecha(l.abiertoEl))} → usar antes del ${esc(L.formatoFecha(e.fecha))}</dd>` : ''}
+        <dt>PEPS</dt><dd>${hermanos.length > 1 ? (pos === 1 ? '<b>Usar primero</b>' : `${pos}º de ${hermanos.length} en esta ubicación`) : 'Único lote aquí'}</dd>
+        <dt>Registró</dt><dd>${esc(l.creadoPor || '—')} · ${esc(l.creadoEn ? new Date(l.creadoEn).toLocaleString('es-MX') : '')}</dd>
+        ${l.nota ? `<dt>Nota</dt><dd>${esc(l.nota)}</dd>` : ''}
+      </dl>
+    </div>
+    <div class="acciones-lote">
+      <button class="btn" data-accion="f-salida" data-id="${esc(l.id)}" data-tipo="consumo">Usar / vender</button>
+      <button class="btn rojo" data-accion="f-salida" data-id="${esc(l.id)}" data-tipo="merma">Merma (tirar)</button>
+      <button class="btn sec" data-accion="f-mover" data-id="${esc(l.id)}">Mover</button>
+      ${p.vidaAbiertoDias > 0 && !l.abiertoEl ? `<button class="btn sec" data-accion="abrir" data-id="${esc(l.id)}">Marcar abierto</button>` : ''}
+      <button class="btn sec" data-accion="f-editar" data-id="${esc(l.id)}">Corregir</button>
+      <button class="btn sec" data-accion="cerrar">Cerrar</button>
+    </div>`);
+}
+
+function formSalida(id, tipo) {
+  const l = D.lotes.find((x) => x.id === id);
+  const p = D.productos[l.codigo] || {};
+  dialogo(`
+    <h3>${tipo === 'merma' ? 'Registrar merma' : 'Registrar uso'}: ${esc(p.nombre || l.nombre)}</h3>
+    <form id="form-salida" class="form" data-id="${esc(id)}" data-tipo="${tipo}">
+      <label>Cantidad (${esc(p.uom || '')}) — hay ${esc(L.formatoCantidad(l.cantidad, p.uom))}
+        <input id="s-cant" type="number" step="any" min="0" max="${l.cantidad}" value="${l.cantidad}" inputmode="decimal" required>
+      </label>
+      ${tipo === 'merma' ? `<label>Motivo
+        <select id="s-motivo"><option>Caducado</option><option>Dañado / mal estado</option><option>Abierto fuera de tiempo</option><option>Otro</option></select></label>
+        ${p.costo ? `<p class="ayuda">Costo aproximado: <b id="s-importe">${esc(L.formatoDinero(l.cantidad * p.costo))}</b></p>` : ''}` : ''}
+      <div class="acciones">
+        <button type="button" class="btn sec" data-accion="lote" data-id="${esc(id)}">Atrás</button>
+        <button type="submit" class="btn ${tipo === 'merma' ? 'rojo' : ''}">Confirmar</button>
+      </div>
+    </form>`);
+}
+
+function formMover(id) {
+  const l = D.lotes.find((x) => x.id === id);
+  const p = D.productos[l.codigo] || {};
+  const destinos = ubicaciones().filter((u) => u.id !== l.ubicacion);
+  dialogo(`
+    <h3>Mover: ${esc(p.nombre || l.nombre)}</h3>
+    <form id="form-mover" class="form" data-id="${esc(id)}">
+      <label>Hacia<select id="m-hacia">${destinos.map((u) => `<option value="${esc(u.id)}">${esc(u.nombre)}</option>`).join('')}</select></label>
+      <label>Cantidad (${esc(p.uom || '')}) — hay ${esc(L.formatoCantidad(l.cantidad, p.uom))}
+        <input id="m-cant" type="number" step="any" min="0" max="${l.cantidad}" value="${l.cantidad}" inputmode="decimal" required></label>
+      <p class="ayuda">Úsalo para traspasos que todavía no salen en el reporte. Al importar el siguiente reporte, la app vuelve a cuadrar con Vista.</p>
+      <div class="acciones">
+        <button type="button" class="btn sec" data-accion="lote" data-id="${esc(id)}">Atrás</button>
+        <button type="submit" class="btn">Mover</button>
+      </div>
+    </form>`);
+}
+
+function formEditar(id) {
+  const l = D.lotes.find((x) => x.id === id);
+  const p = D.productos[l.codigo] || {};
+  dialogo(`
+    <h3>Corregir lote: ${esc(p.nombre || l.nombre)}</h3>
+    <form id="form-editar" class="form" data-id="${esc(id)}">
+      <div class="fila">
+        <label>Cantidad (${esc(p.uom || '')})<input id="e-cant" type="number" step="any" min="0" value="${l.cantidad}" inputmode="decimal" required></label>
+        <label>Caducidad<input id="e-cad" type="date" value="${esc(l.caducidad)}" required></label>
+      </div>
+      <label>Nota<input id="e-nota" value="${esc(l.nota || '')}"></label>
+      <p class="ayuda">Si pones cantidad 0, el lote se da por terminado.</p>
+      <div class="acciones">
+        <button type="button" class="btn sec" data-accion="lote" data-id="${esc(id)}">Atrás</button>
+        <button type="submit" class="btn">Guardar</button>
+      </div>
+    </form>`);
+}
+
+// ------------------------------------------------------------ vista: IMPORTAR
+function vImportar() {
+  return `
+  <section class="encabezado-vista"><h2>Importar reporte de Vista</h2></section>
+  <div class="tarjeta">
+    <p>Sube el PDF <b>Historical – Stock Variance Report</b> (todas las ubicaciones). La app:</p>
+    <ol class="pasos">
+      <li>Actualiza la existencia de cada producto en Almacén, Spyral y Punto de venta.</li>
+      <li>Mueve los lotes según los traspasos, <b>los más viejos primero</b>.</li>
+      <li>Descuenta por <b>PEPS</b> lo que ya se vendió o usó.</li>
+      <li>Te dice qué existencias no tienen fecha todavía.</li>
+    </ol>
+    <label class="subir">
+      <input type="file" id="archivo" accept="application/pdf,.pdf">
+      <span>📄 Elegir PDF</span>
+    </label>
+    <div id="estado-imp"></div>
+  </div>
+  <div id="vista-previa"></div>
+  <section class="encabezado-vista"><h3>Importaciones anteriores</h3></section>
+  <div id="hist-imp"></div>`;
+}
+
+function refrescarImportar() {
+  $('#hist-imp').innerHTML = D.importaciones.length
+    ? `<div class="tabla">${D.importaciones.map((i) => `<div class="tabla-f"><span>${esc(fechaHora(i.desde))} → ${esc(fechaHora(i.hasta))}</span><span>${esc(i.usuario || '')}</span><span class="ayuda">${i.resumen ? `${i.resumen.filas} filas · ${i.resumen.consumos} PEPS · ${i.resumen.traslados} traslados` : ''}</span></div>`).join('')}</div>`
+    : '<p class="vacio">Todavía no se ha importado ningún reporte.</p>';
+}
+const fechaHora = (s) => (s ? new Date(s).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—');
+
+async function cargarArchivo(file) {
+  if (!file) return;
+  $('#estado-imp').innerHTML = '<p class="cargando">Leyendo PDF…</p>';
+  $('#vista-previa').innerHTML = '';
+  try {
+    const paginas = await leerPDF(file);
+    const reporte = parsearReporteVista(paginas);
+    if (!reporte.filas.length) throw new Error(reporte.esReporte ? 'No encontré productos en el reporte.' : 'Este PDF no parece ser el reporte Stock Variance de Vista.');
+    const yaImportado = D.importaciones.find((i) => i.id === L.idImportacion(reporte.desde, reporte.hasta));
+    E.importacion = { archivo: file.name, reporte, yaImportado, opciones: { aplicarTraspasos: !yaImportado, ausentesComoCero: true } };
+    $('#estado-imp').innerHTML = '';
+    planYVista();
+  } catch (e) {
+    console.error(e);
+    $('#estado-imp').innerHTML = `<p class="error">No se pudo leer: ${esc(e.message || e)}</p>`;
+  }
+}
+
+function planYVista() {
+  const imp = E.importacion;
+  imp.plan = L.planificarImportacion({ reporte: imp.reporte, productos: D.productos, lotes: D.lotes, stock: D.stock, opciones: imp.opciones });
+  const { reporte: r, plan } = imp;
+  const nom = (c) => D.productos[c]?.nombre || plan.productosUpsert.find((p) => p.codigo === c)?.nombre || c;
+  const uom = (c) => D.productos[c]?.uom || plan.productosUpsert.find((p) => p.codigo === c)?.uom || '';
+  const det = (titulo, arr, fila) => (arr.length ? `<details><summary>${titulo} <b>${arr.length}</b></summary><div class="tabla">${arr.slice(0, 300).map(fila).join('')}</div></details>` : '');
+  const nuevos = plan.productosUpsert.filter((p) => p.nuevo);
+  const cons = plan.movimientos.filter((m) => m.tipo === 'consumo');
+  const tras = plan.movimientos.filter((m) => m.tipo === 'traslado');
+  $('#vista-previa').innerHTML = `
+  <div class="tarjeta">
+    <h3>${esc(r.sucursal || 'Reporte')} · ${esc(fechaHora(r.desde))} → ${esc(fechaHora(r.hasta))}</h3>
+    <div class="mini-kpis">${r.ubicaciones.map((u) => `<span><b>${u.productos}</b>${esc(u.nombre)}</span>`).join('')}</div>
+    ${imp.yaImportado ? `<p class="aviso">⚠️ Este mismo periodo ya se importó (${esc(fechaHora(imp.yaImportado.fecha))}, ${esc(imp.yaImportado.usuario || '')}). Los traspasos ya se aplicaron, por eso están desactivados.</p>` : ''}
+    ${r.avisos.length ? `<details><summary>⚠️ Avisos de lectura <b>${r.avisos.length}</b></summary><ul>${r.avisos.map((a) => `<li>${esc(a)}</li>`).join('')}</ul></details>` : ''}
+    <label class="switch"><input type="checkbox" id="o-tras" ${imp.opciones.aplicarTraspasos ? 'checked' : ''}> Mover lotes según los traspasos del reporte</label>
+    <label class="switch"><input type="checkbox" id="o-aus" ${imp.opciones.ausentesComoCero ? 'checked' : ''}> Si un producto ya no aparece en una ubicación, tomarlo como agotado</label>
+    <div class="mini-kpis">
+      <span><b>${nuevos.length}</b>productos nuevos</span>
+      <span><b>${tras.length}</b>lotes movidos</span>
+      <span><b>${cons.length}</b>descuentos PEPS</span>
+      <span><b>${plan.sinFecha.length}</b>sin fecha</span>
+    </div>
+    ${det('Productos nuevos', nuevos, (p) => `<div class="tabla-f"><span>${esc(p.nombre)}</span><span class="mono">${esc(p.codigo)}</span><span>${p.controlaCaducidad ? `caduca · alerta ${p.diasAlerta} d` : 'no caduca'}</span></div>`)}
+    ${det('Lotes que se mueven', tras, (m) => `<div class="tabla-f"><span>${esc(nom(m.codigo))}</span><span>${esc(L.formatoCantidad(m.cantidad, uom(m.codigo)))}</span><span>${esc(cortoUbic(m.ubicacion))} → ${esc(cortoUbic(m.hacia))} · cad. ${esc(L.formatoFecha(m.caducidad))}</span></div>`)}
+    ${det('Descuentos por PEPS', cons, (m) => `<div class="tabla-f"><span>${esc(nom(m.codigo))}</span><span>−${esc(L.formatoCantidad(m.cantidad, uom(m.codigo)))}</span><span>${esc(cortoUbic(m.ubicacion))} · cad. ${esc(L.formatoFecha(m.caducidad))}</span></div>`)}
+    ${det('Existencias sin fecha', plan.sinFecha, (s) => `<div class="tabla-f"><span>${esc(nom(s.codigo))}</span><span>${esc(L.formatoCantidad(s.cantidad, uom(s.codigo)))}</span><span>${esc(cortoUbic(s.ubicacion))}</span></div>`)}
+    ${det('Saldos negativos en Vista (revisar)', plan.negativos, (s) => `<div class="tabla-f"><span>${esc(nom(s.codigo))}</span><span>${esc(L.formatoCantidad(s.saldo, uom(s.codigo)))}</span><span>${esc(cortoUbic(s.ubicacion))}</span></div>`)}
+    <div class="acciones"><button class="btn sec" data-accion="cancelar-imp">Cancelar</button><button class="btn" data-accion="aplicar-imp">Aplicar importación</button></div>
+  </div>`;
+}
+
+async function aplicarImportacion() {
+  const imp = E.importacion;
+  if (!imp?.plan) return;
+  const btn = $('[data-accion="aplicar-imp"]');
+  btn.disabled = true;
+  btn.textContent = 'Aplicando…';
+  // Se recalcula con los datos más recientes por si alguien registró algo mientras tanto
+  imp.plan = L.planificarImportacion({ reporte: imp.reporte, productos: D.productos, lotes: D.lotes, stock: D.stock, opciones: imp.opciones });
+  const ops = L.opsDeImportacion(imp.plan, { usuario: store.usuario.nombre, archivo: imp.archivo, ubicaciones: imp.reporte.ubicaciones });
+  if (await guardar(ops, 'Reporte importado')) {
+    const pend = E.importacion.plan.sinFecha.length;
+    E.importacion = null;
+    $('#vista-previa').innerHTML = `<div class="tarjeta ok-box"><p>✅ Reporte importado.</p>${pend ? `<p>Hay <b>${pend}</b> existencias sin fecha.</p><button class="btn" data-accion="ir" data-vista="agregar">Registrar fechas pendientes</button>` : ''}</div>`;
+    $('#archivo').value = '';
+  } else {
+    btn.disabled = false;
+    btn.textContent = 'Aplicar importación';
+  }
+}
+
+// ------------------------------------------------------------ vista: HISTORIAL
+const TIPOS = { alta: 'Alta', consumo: 'Uso', merma: 'Merma', traslado: 'Traslado', ajuste: 'Corrección', apertura: 'Apertura' };
+function vHistorial() {
+  return `
+  <section class="encabezado-vista"><h2>Historial</h2>
+    <div class="grupo-btn"><button class="btn sec" data-accion="csv-lotes">Lotes (Excel)</button><button class="btn sec" data-accion="csv-mov">Movimientos (Excel)</button></div>
+  </section>
+  <div id="merma-mes"></div>
+  <div class="buscador"><select id="tipo-mov"><option value="">Todos los movimientos</option>${Object.entries(TIPOS).map(([k, v]) => `<option value="${k}" ${E.tipoMov === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+  <div id="lista-mov"></div>`;
+}
+
+function refrescarHistorial() {
+  const mes = L.hoyISO().slice(0, 7);
+  const mermas = D.movimientos.filter((m) => m.tipo === 'merma' && String(m.fecha).startsWith(mes));
+  const total = mermas.reduce((a, m) => a + (Number(m.importe) || 0), 0);
+  $('#merma-mes').innerHTML = `<div class="kpis"><div class="kpi k-vencido"><span class="kpi-n">${L.formatoDinero(total)}</span><span class="kpi-t">Merma registrada este mes (${mermas.length})</span></div></div>`;
+  const lista = D.movimientos.filter((m) => !E.tipoMov || m.tipo === E.tipoMov);
+  $('#lista-mov').innerHTML = !lista.length ? '<p class="vacio">Sin movimientos.</p>' : `<div class="movs">${lista.map((m) => {
+    const p = D.productos[m.codigo];
+    return `<div class="mov t-${esc(m.tipo)}">
+      <span class="mov-t">${esc(TIPOS[m.tipo] || m.tipo)}${m.origen === 'importacion' ? '<small>reporte</small>' : ''}</span>
+      <span class="mov-d"><b>${esc(p?.nombre || m.codigo)}</b><small>${esc(L.formatoCantidad(m.cantidad, p?.uom))} · ${esc(cortoUbic(m.ubicacion))}${m.hacia ? ` → ${esc(cortoUbic(m.hacia))}` : ''}${m.caducidad ? ` · cad. ${esc(L.formatoFecha(m.caducidad))}` : ''}${m.motivo ? ` · ${esc(m.motivo)}` : ''}${m.importe ? ` · ${esc(L.formatoDinero(m.importe))}` : ''}</small></span>
+      <span class="mov-u">${esc(m.usuario || '')}<small>${esc(fechaHora(m.fecha))}</small></span>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function descargarCSV(nombre, filas) {
+  const csv = filas.map((f) => f.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = nombre;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ------------------------------------------------------------ navegación y render
+const VISTAS = {
+  inicio: { titulo: 'Inicio', icono: '⏱️', render: vInicio, refrescar: refrescarInicio },
+  agregar: { titulo: 'Registrar', icono: '➕', render: vAgregar, refrescar: refrescarAgregar },
+  productos: { titulo: 'Productos', icono: '📦', render: vProductos, refrescar: refrescarProductos },
+  importar: { titulo: 'Importar', icono: '📄', render: vImportar, refrescar: refrescarImportar },
+  historial: { titulo: 'Historial', icono: '🕘', render: vHistorial, refrescar: refrescarHistorial },
+};
+
+function renderNav() {
+  const urg = items().filter((i) => i.estado.nivel === 'vencido' || i.estado.nivel === 'urgente').length;
+  const pend = pendientes().length;
+  const badge = { inicio: urg, agregar: pend };
+  $('#nav').innerHTML = Object.entries(VISTAS).map(([k, v]) => `<button class="${E.vista === k ? 'activo' : ''}" data-accion="ir" data-vista="${k}">
+    <span class="ico">${v.icono}</span><span>${v.titulo}</span>${badge[k] ? `<span class="badge ${k === 'inicio' ? 'rojo' : ''}">${badge[k] > 99 ? '99+' : badge[k]}</span>` : ''}</button>`).join('');
+}
+
+function render() {
+  $('#vista').innerHTML = VISTAS[E.vista].render();
+  VISTAS[E.vista].refrescar();
+  renderNav();
+}
+
+function alCambiarDatos() {
+  if (!$('#vista').firstElementChild) return;
+  VISTAS[E.vista].refrescar();
+  renderNav();
+}
+
+function ir(vista) {
+  E.vista = vista;
+  E.nivel = null;
+  render();
+  window.scrollTo({ top: 0 });
+  history.replaceState(null, '', `#${vista}`);
+}
+
+// ------------------------------------------------------------ eventos
+const ACCIONES = {
+  ir: (d) => ir(d.vista),
+  ubic: (d) => { E.ubic = d.id; VISTAS[E.vista].refrescar(); $$('.chip').forEach((c) => c.classList.toggle('activo', c.dataset.id === d.id)); },
+  nivel: (d) => { E.nivel = E.nivel === d.nivel ? null : d.nivel; refrescarInicio(); },
+  lote: (d) => dialogoLote(d.id),
+  cerrar: () => cerrarDialogo(),
+  'f-salida': (d) => formSalida(d.id, d.tipo),
+  'f-mover': (d) => formMover(d.id),
+  'f-editar': (d) => formEditar(d.id),
+  abrir: async (d) => {
+    const l = D.lotes.find((x) => x.id === d.id);
+    if (await guardar(L.opsAbrirLote({ lote: l }, store.usuario.nombre), 'Marcado como abierto')) setTimeout(() => dialogoLote(d.id), 150);
+  },
+  producto: (d) => dialogoProducto(d.codigo),
+  'nuevo-producto': () => dialogoProducto(null),
+  'lote-de': (d) => { cerrarDialogo(); E.agregar.codigo = d.codigo; ir('agregar'); },
+  prefill: (d) => {
+    E.agregar.codigo = d.codigo;
+    E.agregar.ubicacion = d.ubic;
+    $('#f-prod').value = etiquetaProd(D.productos[d.codigo]);
+    $('#f-ubic').value = d.ubic;
+    actualizarInfoProd();
+    $('#f-unidad').value = '1';
+    $('#f-cant').value = d.cant;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    $('#f-cad').focus();
+  },
+  compartir: async () => {
+    const lista = filtrarUbic(items(), (i) => i.lote.ubicacion);
+    const texto = L.textoResumen({ items: lista, sucursal: nombreSucursal, ubicaciones: ubicaciones() });
+    if (navigator.share) {
+      try { await navigator.share({ text: texto }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, '_blank');
+  },
+  'cancelar-imp': () => { E.importacion = null; $('#vista-previa').innerHTML = ''; $('#archivo').value = ''; },
+  'aplicar-imp': () => aplicarImportacion(),
+  'csv-lotes': () => {
+    const filas = [['Código', 'Producto', 'Ubicación', 'Cantidad', 'Unidad', 'Caducidad', 'Días', 'Estado', 'Abierto el', 'Registró', 'Nota']];
+    for (const i of items()) filas.push([i.lote.codigo, i.producto?.nombre || i.lote.nombre, nomUbic(i.lote.ubicacion), i.lote.cantidad, i.producto?.uom || '', i.estado.fecha, i.estado.dias, L.NIVELES[i.estado.nivel].etiqueta, i.lote.abiertoEl || '', i.lote.creadoPor || '', i.lote.nota || '']);
+    descargarCSV(`lotes_${L.hoyISO()}.csv`, filas);
+  },
+  'csv-mov': () => {
+    const filas = [['Fecha', 'Tipo', 'Código', 'Producto', 'Cantidad', 'Unidad', 'Ubicación', 'Hacia', 'Caducidad', 'Motivo', 'Importe', 'Usuario', 'Origen']];
+    for (const m of D.movimientos) {
+      const p = D.productos[m.codigo];
+      filas.push([m.fecha, TIPOS[m.tipo] || m.tipo, m.codigo, p?.nombre || '', m.cantidad, p?.uom || '', nomUbic(m.ubicacion), m.hacia ? nomUbic(m.hacia) : '', m.caducidad || '', m.motivo || '', m.importe || '', m.usuario || '', m.origen || '']);
+    }
+    descargarCSV(`movimientos_${L.hoyISO()}.csv`, filas);
+  },
+  salir: async () => { await store.logout(); },
+};
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-accion]');
+  if (!el) return;
+  const fn = ACCIONES[el.dataset.accion];
+  if (fn) { ev.preventDefault(); fn(el.dataset, el); }
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.target.matches('article[data-accion]')) ev.target.click();
+});
+document.addEventListener('input', (ev) => {
+  const t = ev.target;
+  if (t.id === 'buscar') { E.buscar = t.value; refrescarInicio(); }
+  if (t.id === 'buscar-prod') { E.buscarProd = t.value; refrescarProductos(); }
+  if (t.id === 'f-prod') actualizarInfoProd();
+  if (t.id === 's-cant' && $('#s-importe')) {
+    const f = $('#form-salida');
+    const l = D.lotes.find((x) => x.id === f.dataset.id);
+    $('#s-importe').textContent = L.formatoDinero(Number(t.value) * (D.productos[l.codigo]?.costo || 0));
+  }
+});
+document.addEventListener('change', (ev) => {
+  const t = ev.target;
+  if (t.id === 'solo-caducan') { E.soloCaducan = t.checked; refrescarProductos(); }
+  if (t.id === 'f-ubic') actualizarInfoProd();
+  if (t.id === 'tipo-mov') { E.tipoMov = t.value; refrescarHistorial(); }
+  if (t.id === 'archivo') cargarArchivo(t.files[0]);
+  if (t.id === 'o-tras' || t.id === 'o-aus') {
+    E.importacion.opciones = { aplicarTraspasos: $('#o-tras').checked, ausentesComoCero: $('#o-aus').checked };
+    planYVista();
+  }
+});
+document.addEventListener('submit', async (ev) => {
+  const f = ev.target;
+  if (f.id === 'form-lote') return guardarLote(ev);
+  ev.preventDefault();
+  const usuario = store.usuario.nombre;
+  if (f.id === 'form-prod') return guardarProducto(f);
+  const l = D.lotes.find((x) => x.id === f.dataset.id);
+  if (!l) return toast('Ese lote ya no existe.', 'error');
+  if (f.id === 'form-salida') {
+    const cant = Number($('#s-cant').value);
+    if (!(cant > 0)) return toast('Cantidad inválida.', 'error');
+    const tipo = f.dataset.tipo;
+    const ops = L.opsSalida({ lote: l, cantidad: cant, tipo, motivo: tipo === 'merma' ? $('#s-motivo').value : '', producto: D.productos[l.codigo], stockDoc: stockDe(l.codigo, l.ubicacion) }, usuario);
+    if (await guardar(ops, tipo === 'merma' ? 'Merma registrada' : 'Uso registrado')) cerrarDialogo();
+  }
+  if (f.id === 'form-mover') {
+    const cant = Number($('#m-cant').value);
+    const hacia = $('#m-hacia').value;
+    if (!(cant > 0)) return toast('Cantidad inválida.', 'error');
+    const ops = L.opsTraslado({ lote: l, cantidad: cant, hacia, stockOrigen: stockDe(l.codigo, l.ubicacion), stockDestino: stockDe(l.codigo, hacia) }, usuario);
+    if (await guardar(ops, 'Lote movido')) cerrarDialogo();
+  }
+  if (f.id === 'form-editar') {
+    const nueva = Number($('#e-cant').value);
+    const disp = disponible(l.codigo, l.ubicacion, l.id);
+    if (disp !== null && nueva > disp + L.EPS) return toast(mensajeExceso(disp, D.productos[l.codigo]?.uom, l.ubicacion), 'error');
+    const ops = L.opsEditarLote({ lote: l, cantidad: nueva, caducidad: $('#e-cad').value, nota: $('#e-nota').value.trim() }, usuario);
+    if (await guardar(ops, 'Lote corregido')) cerrarDialogo();
+  }
+});
+$('#dlg').addEventListener('click', (ev) => { if (ev.target.id === 'dlg') cerrarDialogo(); });
+
+// ------------------------------------------------------------ login y arranque
+function pantallaLogin(error = '') {
+  $('#app').classList.add('sin-sesion');
+  $('#login').innerHTML = `
+  <form id="form-login" class="tarjeta form login">
+    <img src="icon-192.png" alt="" width="72" height="72">
+    <h1>Caducidades</h1>
+    <p class="ayuda">${esc(nombreSucursal)}</p>
+    <label>Usuario<input id="l-user" autocomplete="username" required autocapitalize="none"></label>
+    <label>Contraseña<input id="l-pass" type="password" autocomplete="current-password" required></label>
+    ${error ? `<p class="error">${esc(error)}</p>` : ''}
+    <button class="btn grande" type="submit">Entrar</button>
+  </form>`;
+  $('#form-login').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const b = $('#form-login button');
+    b.disabled = true;
+    b.textContent = 'Entrando…';
+    try {
+      await store.login($('#l-user').value, $('#l-pass').value);
+    } catch (e) {
+      const msg = /invalid|wrong|not-found|credential/i.test(e.code || '') ? 'Usuario o contraseña incorrectos.' : /network/i.test(e.code || '') ? 'Sin conexión. Intenta de nuevo.' : e.message;
+      pantallaLogin(msg);
+    }
+  }, true);
+}
+
+function actualizarConexion() {
+  $('#conexion').className = navigator.onLine ? 'en-linea' : 'sin-linea';
+  $('#conexion').textContent = navigator.onLine ? '' : 'Sin conexión · los cambios se guardan y se sincronizan después';
+}
+
+async function iniciar() {
+  $('#sucursal').textContent = nombreSucursal;
+  try {
+    store = await crearStore();
+  } catch (e) {
+    console.error(e);
+    $('#vista').innerHTML = `<div class="tarjeta"><p class="error">No se pudo iniciar la conexión con la base de datos. Revisa firebase-config.js y tu internet.</p><p class="ayuda">${esc(e.message || e)}</p></div>`;
+    return;
+  }
+  D = store.datos;
+  store.onError = (e) => toast(/permission/i.test(e.code || e.message) ? 'Sin permiso para esa operación (revisa las reglas de Firestore).' : `Error: ${e.message || e}`, 'error');
+  if (store.modo === 'local') $('#modo').innerHTML = '<span class="modo-prueba">Modo prueba: los datos solo se guardan en este dispositivo</span>';
+  store.suscribir(alCambiarDatos);
+  store.onAuth((u) => {
+    if (!u) return pantallaLogin();
+    $('#app').classList.remove('sin-sesion');
+    $('#login').innerHTML = '';
+    $('#usuario').innerHTML = `${esc(u.nombre)}${store.modo === 'nube' ? ' · <button class="link" data-accion="salir">Salir</button>' : ''}`;
+    const h = location.hash.slice(1);
+    E.vista = VISTAS[h] ? h : 'inicio';
+    render();
+  });
+  window.addEventListener('online', actualizarConexion);
+  window.addEventListener('offline', actualizarConexion);
+  actualizarConexion();
+}
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));
+}
+iniciar();
