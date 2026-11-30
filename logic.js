@@ -127,6 +127,19 @@ export function ordenarPEPS(lotes, productos = {}) {
   });
 }
 
+/**
+ * Lote "gemelo": mismo producto, misma ubicación, misma caducidad y mismo estado de apertura.
+ * Si existe, en vez de tener dos líneas se suman en una sola (la más antigua).
+ */
+export function buscarGemelo(lotes, { codigo, ubicacion, caducidad, abiertoEl = '' }, excluirId = null) {
+  const candidatos = lotes.filter((l) =>
+    (l.estado ?? 'activo') === 'activo' && l.id !== excluirId && l.codigo === codigo && l.ubicacion === ubicacion &&
+    l.caducidad === caducidad && (l.abiertoEl || '') === (abiertoEl || '') && Number(l.cantidad) > EPS);
+  return candidatos.sort((a, b) => String(a.creadoEn || '').localeCompare(String(b.creadoEn || '')))[0] || null;
+}
+
+const unirNotas = (a, b) => [a, b].filter(Boolean).join(' · ');
+
 const clave = (codigo, ubicacion) => `${ubicacion}__${codigo}`;
 export const idStock = (codigo, ubicacion) => `${ubicacion}_${codigo}`;
 
@@ -202,17 +215,28 @@ export function planificarImportacion({ reporte, productos = {}, lotes = [], sto
             const d = destinos.find((x) => x.restante > EPS);
             if (!d) break;
             const q = r4(Math.min(lote.cantidad, porMover, d.restante));
+            const gemelo = buscarGemelo([...sim.values()], { codigo, ubicacion: d.ubicacion, caducidad: lote.caducidad, abiertoEl: lote.abiertoEl }, lote.id);
+            const caducidadMovida = lote.caducidad;
             if (q >= lote.cantidad - EPS) {
-              lote.ubicacion = d.ubicacion; // se mueve el lote completo
+              if (gemelo) { // ya hay un lote con esa fecha en destino: se suman
+                gemelo.cantidad = r4(gemelo.cantidad + lote.cantidad);
+                lote.cantidad = 0;
+                lote._fusionado = gemelo.id;
+              } else {
+                lote.ubicacion = d.ubicacion; // se mueve el lote completo
+              }
             } else {
               lote.cantidad = r4(lote.cantidad - q);
-              const nuevo = { ...lote, id: nuevoId('L'), cantidad: q, ubicacion: d.ubicacion, origenLote: lote.id, _nuevo: true };
-              sim.set(nuevo.id, nuevo);
+              if (gemelo) gemelo.cantidad = r4(gemelo.cantidad + q);
+              else {
+                const nuevo = { ...lote, id: nuevoId('L'), cantidad: q, ubicacion: d.ubicacion, origenLote: lote.id, _nuevo: true };
+                sim.set(nuevo.id, nuevo);
+              }
             }
-            movimientos.push({ tipo: 'traslado', codigo, cantidad: q, ubicacion: origen.ubicacion, hacia: d.ubicacion, caducidad: lote.caducidad, loteId: lote.id });
+            movimientos.push({ tipo: 'traslado', codigo, cantidad: q, ubicacion: origen.ubicacion, hacia: d.ubicacion, caducidad: caducidadMovida, loteId: lote.id });
             porMover = r4(porMover - q);
             d.restante = r4(d.restante - q);
-            if (lote.ubicacion === d.ubicacion) break;
+            if (lote.ubicacion === d.ubicacion || lote.cantidad <= EPS) break;
           }
           if (porMover <= EPS || !destinos.some((x) => x.restante > EPS)) break;
         }
@@ -271,7 +295,8 @@ export function planificarImportacion({ reporte, productos = {}, lotes = [], sto
     }
     const o = originales.get(l.id);
     if (Math.abs(o.cantidad - l.cantidad) > 1e-6 || o.ubicacion !== l.ubicacion) {
-      lotesActualizar.push({ id: l.id, cambios: { cantidad: terminado ? 0 : r4(l.cantidad), ubicacion: l.ubicacion, estado: terminado ? 'consumido' : 'activo' } });
+      const estado = terminado ? (l._fusionado ? 'fusionado' : 'consumido') : 'activo';
+      lotesActualizar.push({ id: l.id, cambios: { cantidad: terminado ? 0 : r4(l.cantidad), ubicacion: l.ubicacion, estado, ...(l._fusionado ? { fusionadoEn: l._fusionado } : {}) } });
     }
   }
 
@@ -331,8 +356,18 @@ function ajusteStock(stockDoc, delta, ahora) {
   return [{ op: 'update', col: 'stock', id: idStock(stockDoc.codigo, stockDoc.ubicacion), data: { saldo: r4(Math.max(0, Number(stockDoc.saldo) + delta)), actualizadoEn: ahora } }];
 }
 
-export function opsAltaLote({ producto, ubicacion, cantidad, caducidad, nota = '' }, usuario) {
+export function opsAltaLote({ producto, ubicacion, cantidad, caducidad, nota = '', lotes = [] }, usuario) {
   const ahora = new Date().toISOString();
+  const gemelo = buscarGemelo(lotes, { codigo: producto.codigo, ubicacion, caducidad });
+  if (gemelo) {
+    const q = r4(cantidad);
+    const ops = [
+      { op: 'update', col: 'lotes', id: gemelo.id, data: { cantidad: r4(Number(gemelo.cantidad) + q), cantidadInicial: r4(Number(gemelo.cantidadInicial || gemelo.cantidad) + q), nota: unirNotas(gemelo.nota, nota), actualizadoEn: ahora } },
+      { op: 'set', col: 'movimientos', id: nuevoId('M'), data: { tipo: 'alta', codigo: producto.codigo, cantidad: q, ubicacion, caducidad, loteId: gemelo.id, nota: unirNotas(nota, 'sumado al lote con la misma fecha'), origen: 'manual', usuario, fecha: ahora } },
+    ];
+    ops.fusion = true;
+    return ops;
+  }
   const id = nuevoId('L');
   const lote = {
     id, codigo: producto.codigo, nombre: producto.nombre, ubicacion,
@@ -357,11 +392,19 @@ export function opsSalida({ lote, cantidad, tipo = 'consumo', motivo = '', produ
   ];
 }
 
-export function opsTraslado({ lote, cantidad, hacia, stockOrigen, stockDestino }, usuario) {
+export function opsTraslado({ lote, cantidad, hacia, stockOrigen, stockDestino, lotes = [] }, usuario) {
   const ahora = new Date().toISOString();
   const q = r4(Math.min(Number(cantidad), Number(lote.cantidad)));
   const ops = [];
-  if (q >= Number(lote.cantidad) - EPS) {
+  const gemelo = buscarGemelo(lotes, { codigo: lote.codigo, ubicacion: hacia, caducidad: lote.caducidad, abiertoEl: lote.abiertoEl }, lote.id);
+  const completo = q >= Number(lote.cantidad) - EPS;
+  if (gemelo) {
+    ops.push({ op: 'update', col: 'lotes', id: gemelo.id, data: { cantidad: r4(Number(gemelo.cantidad) + q), actualizadoEn: ahora } });
+    ops.push({ op: 'update', col: 'lotes', id: lote.id, data: completo
+      ? { cantidad: 0, estado: 'fusionado', fusionadoEn: gemelo.id, actualizadoEn: ahora }
+      : { cantidad: r4(lote.cantidad - q), actualizadoEn: ahora } });
+    ops.fusion = true;
+  } else if (completo) {
     ops.push({ op: 'update', col: 'lotes', id: lote.id, data: { ubicacion: hacia, actualizadoEn: ahora } });
   } else {
     const id = nuevoId('L');
@@ -374,13 +417,27 @@ export function opsTraslado({ lote, cantidad, hacia, stockOrigen, stockDestino }
   return ops;
 }
 
-export function opsEditarLote({ lote, cantidad, caducidad, nota }, usuario) {
+export function opsEditarLote({ lote, cantidad, caducidad, nota, lotes = [] }, usuario) {
   const ahora = new Date().toISOString();
   const data = { actualizadoEn: ahora };
   if (cantidad != null) data.cantidad = r4(cantidad);
   if (caducidad) data.caducidad = caducidad;
   if (nota != null) data.nota = nota;
   if (data.cantidad != null && data.cantidad <= EPS) { data.cantidad = 0; data.estado = 'consumido'; }
+
+  // Si después de corregir queda igual que otro lote (misma fecha y ubicación), se juntan.
+  const cantFinal = data.cantidad ?? Number(lote.cantidad);
+  const cadFinal = data.caducidad || lote.caducidad;
+  const gemelo = cantFinal > EPS ? buscarGemelo(lotes, { codigo: lote.codigo, ubicacion: lote.ubicacion, caducidad: cadFinal, abiertoEl: lote.abiertoEl }, lote.id) : null;
+  if (gemelo) {
+    const ops = [
+      { op: 'update', col: 'lotes', id: gemelo.id, data: { cantidad: r4(Number(gemelo.cantidad) + cantFinal), cantidadInicial: r4(Number(gemelo.cantidadInicial || gemelo.cantidad) + cantFinal), nota: unirNotas(gemelo.nota, data.nota ?? lote.nota), actualizadoEn: ahora } },
+      { op: 'update', col: 'lotes', id: lote.id, data: { cantidad: 0, estado: 'fusionado', fusionadoEn: gemelo.id, actualizadoEn: ahora } },
+      { op: 'set', col: 'movimientos', id: nuevoId('M'), data: { tipo: 'ajuste', codigo: lote.codigo, cantidad: cantFinal, antes: { cantidad: lote.cantidad, caducidad: lote.caducidad }, ubicacion: lote.ubicacion, caducidad: cadFinal, loteId: gemelo.id, nota: 'Se juntó con el lote de la misma fecha', origen: 'manual', usuario, fecha: ahora } },
+    ];
+    ops.fusion = true;
+    return ops;
+  }
   return [
     { op: 'update', col: 'lotes', id: lote.id, data },
     { op: 'set', col: 'movimientos', id: nuevoId('M'), data: { tipo: 'ajuste', codigo: lote.codigo, cantidad: data.cantidad ?? lote.cantidad, antes: { cantidad: lote.cantidad, caducidad: lote.caducidad }, ubicacion: lote.ubicacion, caducidad: data.caducidad || lote.caducidad, loteId: lote.id, origen: 'manual', usuario, fecha: ahora } },

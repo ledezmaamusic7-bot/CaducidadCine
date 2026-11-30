@@ -283,7 +283,8 @@ async function guardarLote(ev) {
   if (!caducidad) return toast('Falta la fecha de caducidad.', 'error');
   const disp = disponible(p.codigo, ubicacion);
   if (disp !== null && cantidad > disp + L.EPS) return toast(mensajeExceso(disp, p.uom, ubicacion), 'error');
-  const ok = await guardar(L.opsAltaLote({ producto: p, ubicacion, cantidad, caducidad, nota: $('#f-nota').value.trim() }, store.usuario.nombre), 'Lote guardado');
+  const opsAlta = L.opsAltaLote({ producto: p, ubicacion, cantidad, caducidad, nota: $('#f-nota').value.trim(), lotes: D.lotes }, store.usuario.nombre);
+  const ok = await guardar(opsAlta, opsAlta.fusion ? 'Se sumó al lote que ya tenía esa fecha' : 'Lote guardado');
   if (!ok) return;
   if (L.diasHasta(caducidad) < 0) toast('Ojo: esa fecha ya pasó, el lote aparece como vencido.', 'error');
   E.agregar.ubicacion = ubicacion;
@@ -766,15 +767,15 @@ document.addEventListener('submit', async (ev) => {
     const cant = Number($('#m-cant').value);
     const hacia = $('#m-hacia').value;
     if (!(cant > 0)) return toast('Cantidad inválida.', 'error');
-    const ops = L.opsTraslado({ lote: l, cantidad: cant, hacia, stockOrigen: stockDe(l.codigo, l.ubicacion), stockDestino: stockDe(l.codigo, hacia) }, usuario);
-    if (await guardar(ops, 'Lote movido')) cerrarDialogo();
+    const ops = L.opsTraslado({ lote: l, cantidad: cant, hacia, stockOrigen: stockDe(l.codigo, l.ubicacion), stockDestino: stockDe(l.codigo, hacia), lotes: D.lotes }, usuario);
+    if (await guardar(ops, ops.fusion ? 'Movido y sumado al lote con la misma fecha' : 'Lote movido')) cerrarDialogo();
   }
   if (f.id === 'form-editar') {
     const nueva = Number($('#e-cant').value);
     const disp = disponible(l.codigo, l.ubicacion, l.id);
     if (disp !== null && nueva > disp + L.EPS) return toast(mensajeExceso(disp, D.productos[l.codigo]?.uom, l.ubicacion), 'error');
-    const ops = L.opsEditarLote({ lote: l, cantidad: nueva, caducidad: $('#e-cad').value, nota: $('#e-nota').value.trim() }, usuario);
-    if (await guardar(ops, 'Lote corregido')) cerrarDialogo();
+    const ops = L.opsEditarLote({ lote: l, cantidad: nueva, caducidad: $('#e-cad').value, nota: $('#e-nota').value.trim(), lotes: D.lotes }, usuario);
+    if (await guardar(ops, ops.fusion ? 'Listo: se juntó con el lote de la misma fecha' : 'Lote corregido')) cerrarDialogo();
   }
 });
 $('#dlg').addEventListener('click', (ev) => { if (ev.target.id === 'dlg') cerrarDialogo(); });
