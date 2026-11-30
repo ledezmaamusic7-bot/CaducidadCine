@@ -1,7 +1,7 @@
 // Capa de datos. Dos modos con la misma interfaz:
 //  - "nube": Firebase (Auth + Firestore con caché offline), compartido entre dispositivos.
 //  - "local": localStorage, solo para probar en un dispositivo.
-import { firebaseConfig, dominioUsuarios } from '../firebase-config.js';
+import { firebaseConfig, dominioUsuarios } from './firebase-config.js';
 
 const FB = 'https://www.gstatic.com/firebasejs/10.12.2';
 const LOTE_MAX = 450; // Firestore permite 500 escrituras por lote

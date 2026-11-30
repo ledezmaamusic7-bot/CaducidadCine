@@ -2,7 +2,7 @@ import * as L from './logic.js';
 import { parsearReporteVista, UBICACIONES_CONOCIDAS } from './parser.js';
 import { leerPDF } from './pdfreader.js';
 import { crearStore } from './db.js';
-import { nombreSucursal } from '../firebase-config.js';
+import { nombreSucursal } from './firebase-config.js';
 
 // ------------------------------------------------------------ utilidades
 const $ = (s, el = document) => el.querySelector(s);
@@ -761,7 +761,7 @@ function pantallaLogin(error = '') {
   $('#app').classList.add('sin-sesion');
   $('#login').innerHTML = `
   <form id="form-login" class="tarjeta form login">
-    <img src="icons/icon-192.png" alt="" width="72" height="72">
+    <img src="icon-192.png" alt="" width="72" height="72">
     <h1>Caducidades</h1>
     <p class="ayuda">${esc(nombreSucursal)}</p>
     <label>Usuario<input id="l-user" autocomplete="username" required autocapitalize="none"></label>
