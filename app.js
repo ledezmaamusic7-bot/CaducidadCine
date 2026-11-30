@@ -90,6 +90,23 @@ function items() {
 
 const pendientes = () => L.calcularPendientes(D.stock, D.lotes, D.productos);
 const stockDe = (codigo, ubic) => D.stock.find((s) => s.codigo === codigo && s.ubicacion === ubic);
+
+// Cuánto se puede registrar todavía con fecha: lo que marca Vista menos lo ya registrado.
+// null = no hay dato de Vista para ese producto/ubicación (producto manual), sin límite.
+function disponible(codigo, ubic, excluirLoteId = null) {
+  const s = stockDe(codigo, ubic);
+  if (!s) return null;
+  const reg = D.lotes
+    .filter((l) => l.codigo === codigo && l.ubicacion === ubic && l.id !== excluirLoteId)
+    .reduce((a, l) => a + Number(l.cantidad), 0);
+  return L.r4(Math.max(0, Number(s.saldo) - reg));
+}
+
+function mensajeExceso(disp, uom, ubic) {
+  return disp <= L.EPS
+    ? `Ya está registrado todo lo que marca Vista en ${nomUbic(ubic)}. Si llegó mercancía nueva, importa el reporte más reciente.`
+    : `Solo puedes registrar hasta ${L.formatoCantidad(disp, uom)} en ${nomUbic(ubic)} (lo que marca Vista menos lo que ya tiene fecha).`;
+}
 const filtrarUbic = (arr, f) => (E.ubic === 'TODAS' ? arr : arr.filter((x) => f(x) === E.ubic));
 
 // ------------------------------------------------------------ componentes
@@ -248,8 +265,9 @@ function actualizarInfoProd() {
   const ubic = $('#f-ubic').value;
   const s = stockDe(p.codigo, ubic);
   const reg = D.lotes.filter((l) => l.codigo === p.codigo && l.ubicacion === ubic).reduce((a, l) => a + Number(l.cantidad), 0);
+  const disp = disponible(p.codigo, ubic);
   box.innerHTML = `<span class="mono">${esc(p.codigo)}</span> · ${esc(p.categoria || 'Sin categoría')}
-    ${s ? ` · Vista: <b>${esc(L.formatoCantidad(s.saldo, p.uom))}</b> · con fecha: <b>${esc(L.formatoCantidad(reg, p.uom))}</b>` : ''}
+    ${s ? ` · Vista: <b>${esc(L.formatoCantidad(s.saldo, p.uom))}</b> · con fecha: <b>${esc(L.formatoCantidad(reg, p.uom))}</b> · <span class="${disp > L.EPS ? '' : 'aviso'}">puedes registrar: <b>${esc(L.formatoCantidad(disp, p.uom))}</b></span>` : ''}
     ${p.controlaCaducidad ? '' : ' · <span class="aviso">Este producto está marcado como “no caduca”.</span>'}`;
 }
 
@@ -263,6 +281,8 @@ async function guardarLote(ev) {
   const ubicacion = $('#f-ubic').value;
   if (!(cantidad > 0)) return toast('Escribe una cantidad mayor a 0.', 'error');
   if (!caducidad) return toast('Falta la fecha de caducidad.', 'error');
+  const disp = disponible(p.codigo, ubicacion);
+  if (disp !== null && cantidad > disp + L.EPS) return toast(mensajeExceso(disp, p.uom, ubicacion), 'error');
   const ok = await guardar(L.opsAltaLote({ producto: p, ubicacion, cantidad, caducidad, nota: $('#f-nota').value.trim() }, store.usuario.nombre), 'Lote guardado');
   if (!ok) return;
   if (L.diasHasta(caducidad) < 0) toast('Ojo: esa fecha ya pasó, el lote aparece como vencido.', 'error');
@@ -750,7 +770,10 @@ document.addEventListener('submit', async (ev) => {
     if (await guardar(ops, 'Lote movido')) cerrarDialogo();
   }
   if (f.id === 'form-editar') {
-    const ops = L.opsEditarLote({ lote: l, cantidad: Number($('#e-cant').value), caducidad: $('#e-cad').value, nota: $('#e-nota').value.trim() }, usuario);
+    const nueva = Number($('#e-cant').value);
+    const disp = disponible(l.codigo, l.ubicacion, l.id);
+    if (disp !== null && nueva > disp + L.EPS) return toast(mensajeExceso(disp, D.productos[l.codigo]?.uom, l.ubicacion), 'error');
+    const ops = L.opsEditarLote({ lote: l, cantidad: nueva, caducidad: $('#e-cad').value, nota: $('#e-nota').value.trim() }, usuario);
     if (await guardar(ops, 'Lote corregido')) cerrarDialogo();
   }
 });
