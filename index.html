@@ -1,40 +1,352 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es-MX">
 <head>
-  <meta charset="utf-8">
+  <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Caducidades · Cine</title>
-  <meta name="description" content="Control de caducidades y PEPS para dulcería, Spyral y almacén.">
-  <meta name="theme-color" content="#14161f">
-  <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" href="icon-192.png">
-  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <title>TicketeoMex · Control de gastos del súper</title>
+  <meta name="description" content="Escanea tus tickets, controla tu presupuesto del súper y recibe tu estado de cuenta mensual, con o sin internet.">
+
+  <!-- PWA -->
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0B1B33">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <link rel="stylesheet" href="styles.css">
+  <meta name="apple-mobile-web-app-title" content="TicketeoMex">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400..800&display=swap">
+  <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
-  <div id="app" class="sin-sesion">
-    <header class="barra">
-      <div class="marca">
-        <img src="icon-192.png" alt="" width="32" height="32">
-        <div>
-          <strong>Caducidades</strong>
-          <small id="sucursal"></small>
-        </div>
-      </div>
-      <nav id="nav" class="nav"></nav>
-      <div id="usuario" class="usuario"></div>
-    </header>
-    <div id="conexion"></div>
-    <div id="modo"></div>
-    <div id="login"></div>
-    <main id="vista"></main>
+  <!-- Barra de estado: online / offline -->
+  <div id="barra-estado" class="barra-estado" role="status" aria-live="polite">
+    <span class="punto" aria-hidden="true"></span>
+    <span id="estado-texto">Comprobando conexión…</span>
+    <span id="estado-pendientes" class="pendientes" hidden></span>
   </div>
 
-  <dialog id="dlg"><div id="dlg-body"></div></dialog>
-  <div id="toasts"></div>
+  <!-- Inicio de sesión -->
+  <section id="pantalla-login" class="login" hidden>
+    <div class="tarjeta login-tarjeta">
+      <img src="/icons/icon-192.png" alt="" width="72" height="72" class="login-logo">
+      <h1>Ticketeo<span>Mex</span></h1>
+      <p class="nota">Escanea tus tickets, controla tu presupuesto del súper y recibe tu estado de cuenta cada mes. Cada cuenta tiene sus propios datos.</p>
 
-  <script type="module" src="app.js"></script>
+      <div class="pestanas" role="tablist">
+        <button type="button" role="tab" data-modo="entrar" aria-selected="true">Iniciar sesión</button>
+        <button type="button" role="tab" data-modo="registro" aria-selected="false">Crear cuenta</button>
+      </div>
+
+      <form id="form-login" autocomplete="on">
+        <label id="campo-nombre" hidden>
+          Tu nombre
+          <input name="nombre" maxlength="60" autocomplete="name" placeholder="Ej. Ana López">
+        </label>
+        <label>
+          Usuario
+          <input name="usuario" required minlength="3" maxlength="30" pattern="[A-Za-z0-9._\-]{3,30}"
+                 autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Ej. ana.lopez">
+        </label>
+        <label>
+          Contraseña
+          <input name="password" type="password" required minlength="6" maxlength="200" autocomplete="current-password">
+        </label>
+        <p id="login-error" class="error" role="alert" hidden></p>
+        <button type="submit" id="btn-login" class="btn btn-primario btn-bloque">Iniciar sesión</button>
+      </form>
+
+      <div id="bloque-google" hidden>
+        <div class="separador"><span>o</span></div>
+        <div id="btn-google" class="btn-google"></div>
+      </div>
+
+      <p class="aviso-privacidad">Tus gastos se guardan en la nube de la app. El administrador de TicketeoMex puede verlos y eliminarlos.</p>
+
+      <p id="login-offline" class="aviso" hidden>Estás sin internet. Para iniciar sesión por primera vez necesitas conexión; después la app funciona offline.</p>
+    </div>
+  </section>
+
+  <div id="app" hidden>
+  <header class="encabezado encabezado-app">
+    <div class="encabezado-fila">
+      <div class="marca">
+        <img src="/icons/icon-192.png" alt="" width="42" height="42">
+        <div>
+          <h1>Ticketeo<span>Mex</span></h1>
+          <p class="sub">Control de gastos del súper</p>
+        </div>
+      </div>
+      <button id="btn-instalar" class="btn btn-chico btn-claro" hidden>Instalar app</button>
+    </div>
+
+    <div class="usuario-barra">
+      <img id="usuario-foto" alt="" width="28" height="28" hidden referrerpolicy="no-referrer">
+      <span id="usuario-inicial" class="inicial" aria-hidden="true"></span>
+      <span class="usuario-texto">
+        <strong id="usuario-nombre"></strong>
+        <span id="usuario-detalle" class="nota"></span>
+      </span>
+      <a id="btn-admin" class="btn btn-chico btn-secundario" href="/admin.html" hidden>Admin</a>
+      <button id="btn-salir" class="btn btn-chico btn-claro">Salir</button>
+    </div>
+  </header>
+
+  <main class="contenedor">
+    <!-- Presupuesto del mes -->
+    <section id="tarjeta-presupuesto" class="tarjeta presupuesto" aria-labelledby="titulo-presupuesto">
+      <div class="presupuesto-cab">
+        <h2 id="titulo-presupuesto">Presupuesto de <span id="mes-actual">este mes</span></h2>
+        <button type="button" id="btn-editar-presupuesto" class="btn-texto" hidden>Editar</button>
+      </div>
+
+      <div id="presupuesto-vacio" class="presupuesto-vacio" hidden>
+        <p class="restante">Define tu presupuesto</p>
+        <p>¿Cuánto quieres gastar este mes en el súper? Te iremos diciendo cuánto te queda con cada compra.</p>
+      </div>
+
+      <div id="presupuesto-datos" hidden>
+        <p id="restante-etiqueta" class="restante-etiqueta">Te quedan</p>
+        <p id="restante" class="restante">$0.00</p>
+        <div id="medidor" class="medidor" role="progressbar" aria-label="Presupuesto usado" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
+        <div class="medidor-texto">
+          <span>Gastado <b id="gastado-mes">$0.00</b></span>
+          <span>de <b id="presupuesto-monto">$0.00</b> · <span id="porcentaje">0%</span></span>
+        </div>
+        <p id="por-dia" class="por-dia"></p>
+      </div>
+
+      <form id="form-presupuesto" class="form-presupuesto" hidden>
+        <input name="monto" type="number" inputmode="decimal" min="1" step="0.01" required placeholder="Ej. 4000" aria-label="Presupuesto del mes en pesos">
+        <button type="submit" class="btn btn-primario">Guardar</button>
+        <button type="button" id="btn-cancelar-presupuesto" class="btn btn-claro" hidden>Cancelar</button>
+      </form>
+
+      <button type="button" id="btn-reporte" class="btn btn-secundario btn-reporte">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h6M10 9h2"/></svg>
+        Ver estado de cuenta
+      </button>
+    </section>
+
+    <p id="aviso-ios" class="aviso" hidden>
+      Para instalar en iPhone: toca <strong>Compartir</strong> y luego <strong>Agregar a inicio</strong>.
+    </p>
+
+    <!-- En qué se va el dinero -->
+    <section class="tarjeta resumen" aria-labelledby="titulo-resumen">
+      <div class="cifras">
+        <div>
+          <h2 id="titulo-resumen" class="etiqueta">Gastado este mes</h2>
+          <strong id="total-mes" class="cifra-grande">$0.00</strong>
+        </div>
+        <div>
+          <span class="etiqueta">Total registrado</span>
+          <strong id="total-general" class="cifra">$0.00</strong>
+          <span id="num-gastos" class="nota">0 gastos</span>
+        </div>
+      </div>
+      <div id="categorias" class="categorias" aria-label="Gasto de este mes por categoría"></div>
+    </section>
+
+    <!-- Acciones de datos -->
+    <section class="acciones" aria-label="Datos">
+      <button id="btn-cargar" class="btn btn-primario">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        Cargar mis datos
+      </button>
+      <button id="btn-sync" class="btn btn-secundario">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15m0 5v-5h5"/></svg>
+        Sincronizar
+      </button>
+    </section>
+    <p id="info-sync" class="nota centro"></p>
+
+    <!-- Formulario -->
+    <section class="tarjeta" aria-labelledby="titulo-form">
+      <h2 id="titulo-form">Nuevo gasto</h2>
+      <form id="form-gasto" autocomplete="off">
+        <label>
+          Producto o descripción
+          <input name="descripcion" required maxlength="120" placeholder="Ej. Leche, huevo, tortillas" list="lista-productos">
+          <datalist id="lista-productos"></datalist>
+        </label>
+        <div class="fila">
+          <label>
+            Monto ($)
+            <input name="monto" type="number" inputmode="decimal" min="0.01" step="0.01" required placeholder="0.00">
+          </label>
+          <label>
+            Fecha
+            <input name="fecha" type="date" required>
+          </label>
+        </div>
+        <div class="fila">
+          <label>
+            Categoría
+            <select name="categoria" required>
+              <option>Abarrotes</option>
+              <option>Frutas y verduras</option>
+              <option>Carnes</option>
+              <option>Lácteos</option>
+              <option>Bebidas</option>
+              <option>Limpieza</option>
+              <option>Higiene</option>
+              <option>Otros</option>
+            </select>
+          </label>
+          <label>
+            Tienda
+            <input name="tienda" maxlength="60" placeholder="Ej. Soriana">
+          </label>
+        </div>
+
+        <!-- Sensor nativo: cámara -->
+        <div class="foto-bloque">
+          <span class="etiqueta">Foto del ticket (opcional)</span>
+          <div class="foto-acciones">
+            <button type="button" id="btn-camara" class="btn btn-claro">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+              Tomar foto
+            </button>
+            <label class="btn btn-claro btn-archivo">
+              Elegir imagen
+              <input id="input-foto" type="file" accept="image/*" capture="environment" hidden>
+            </label>
+          </div>
+          <div id="foto-preview" class="foto-preview" hidden>
+            <img alt="Foto del ticket">
+            <button type="button" id="btn-quitar-foto" class="btn-icono" aria-label="Quitar foto">✕</button>
+          </div>
+          <div id="ocr-estado" class="ocr-estado" hidden>
+            <div class="ocr-texto"><span id="ocr-etapa">Leyendo el ticket</span> <span id="ocr-porcentaje"></span></div>
+            <div class="ocr-barra"><span id="ocr-relleno"></span></div>
+          </div>
+          <button type="button" id="btn-leer-ticket" class="btn btn-secundario btn-bloque" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6M9 16h3"/></svg>
+            Leer ticket y desglosar artículos
+          </button>
+        </div>
+
+        <button type="submit" class="btn btn-primario btn-bloque">Guardar gasto</button>
+      </form>
+    </section>
+
+    <!-- Lista -->
+    <section aria-labelledby="titulo-lista">
+      <h2 id="titulo-lista" class="titulo-seccion">Gastos registrados</h2>
+      <ul id="lista-gastos" class="lista"></ul>
+      <p id="lista-vacia" class="vacio">Aún no hay gastos. Registra uno, lee un ticket o toca <strong>Cargar mis datos</strong> si ya tenías gastos en tu cuenta.</p>
+    </section>
+  </main>
+
+  <!-- Botón de soporte -->
+  <button id="btn-soporte" class="fab-soporte" type="button" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>
+    Soporte
+    <span id="soporte-badge" class="badge" hidden></span>
+  </button>
+  </div>
+
+  <!-- Estado de cuenta mensual (se imprime o guarda como PDF) -->
+  <div id="vista-reporte" hidden>
+    <div class="reporte-barra">
+      <button type="button" id="btn-cerrar-reporte" class="btn btn-chico btn-claro">← Volver</button>
+      <select id="reporte-mes" aria-label="Mes del estado de cuenta"></select>
+      <button type="button" id="btn-imprimir" class="btn btn-chico btn-primario">Imprimir / PDF</button>
+    </div>
+    <article id="hoja" class="hoja" aria-live="polite"></article>
+  </div>
+
+  <!-- Chat de soporte -->
+  <dialog id="modal-soporte" class="modal modal-claro modal-chat">
+    <div class="chat-cab">
+      <div>
+        <h2>Soporte</h2>
+        <p class="nota">Escríbenos y te respondemos aquí mismo.</p>
+      </div>
+      <button type="button" id="btn-cerrar-soporte" class="btn btn-chico btn-claro" aria-label="Cerrar">Cerrar</button>
+    </div>
+    <div id="soporte-mensajes" class="chat" aria-live="polite"></div>
+    <p id="soporte-aviso" class="aviso chat-aviso" hidden></p>
+    <div id="soporte-adjunto" class="chat-adjunto" hidden>
+      <img alt="Foto a enviar">
+      <span>Foto lista para enviar</span>
+      <button type="button" id="btn-quitar-adjunto" class="art-quitar" aria-label="Quitar foto">✕</button>
+    </div>
+    <form id="form-soporte" class="chat-form">
+      <label class="btn-adjuntar" title="Adjuntar foto (por ejemplo, de tu ticket)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+        <span class="visualmente-oculto">Adjuntar foto</span>
+        <input id="input-adjunto" type="file" accept="image/*" hidden>
+      </label>
+      <textarea name="texto" rows="2" maxlength="1000" placeholder="Escribe tu mensaje…" aria-label="Mensaje para soporte"></textarea>
+      <button type="submit" class="btn btn-primario">Enviar</button>
+    </form>
+  </dialog>
+
+  <!-- Modal de cámara -->
+  <dialog id="modal-camara" class="modal">
+    <div class="camara">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas" hidden></canvas>
+      <p id="camara-error" class="camara-error" hidden></p>
+    </div>
+    <div class="modal-acciones">
+      <button type="button" id="btn-cancelar-camara" class="btn btn-claro">Cancelar</button>
+      <button type="button" id="btn-voltear" class="btn btn-claro" aria-label="Cambiar cámara">⟲</button>
+      <button type="button" id="btn-capturar" class="btn btn-primario">Capturar</button>
+    </div>
+  </dialog>
+
+  <!-- Revisión del ticket leído -->
+  <dialog id="modal-ticket" class="modal modal-claro">
+    <div class="ticket-cuerpo">
+      <h2>Revisa tu ticket</h2>
+      <p class="nota">Corrige lo que se haya leído mal. Cada artículo se guarda como un gasto.</p>
+      <div class="fila">
+        <label>Tienda <input id="ticket-tienda" maxlength="60"></label>
+        <label>Fecha <input id="ticket-fecha" type="date"></label>
+      </div>
+      <ul id="ticket-articulos" class="ticket-articulos"></ul>
+      <button type="button" id="btn-agregar-articulo" class="btn btn-claro btn-chico">+ Agregar artículo</button>
+      <div class="ticket-totales">
+        <div><span class="etiqueta">Suma de artículos</span><strong id="ticket-suma">$0.00</strong></div>
+        <div><span class="etiqueta">Total del ticket</span><strong id="ticket-total">—</strong></div>
+      </div>
+      <p id="ticket-aviso" class="aviso" hidden></p>
+      <details class="ticket-texto">
+        <summary>Ver el texto que se leyó</summary>
+        <pre id="ticket-texto"></pre>
+      </details>
+    </div>
+    <div class="modal-acciones ticket-acciones">
+      <button type="button" id="btn-cancelar-ticket" class="btn btn-claro">Cancelar</button>
+      <button type="button" id="btn-solo-total" class="btn btn-claro">Solo el total</button>
+      <button type="button" id="btn-guardar-ticket" class="btn btn-primario">Guardar</button>
+    </div>
+  </dialog>
+
+  <!-- Visor de foto -->
+  <dialog id="modal-foto" class="modal">
+    <img id="foto-grande" alt="Ticket">
+    <div class="modal-acciones">
+      <button type="button" class="btn btn-claro" data-cerrar>Cerrar</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="alert" hidden></div>
+
+  <script src="/js/db.js" defer></script>
+  <script src="/js/sync.js" defer></script>
+  <script src="/js/camara.js" defer></script>
+  <script src="/js/catalogo.js" defer></script>
+  <script src="/js/ticket.js" defer></script>
+  <script src="/js/reporte.js" defer></script>
+  <script src="/js/auth.js" defer></script>
+  <script src="/js/soporte.js" defer></script>
+  <script src="/js/app.js" defer></script>
 </body>
 </html>
