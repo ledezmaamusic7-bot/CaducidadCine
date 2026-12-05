@@ -1,24 +1,29 @@
 // ============================================================
-//  CONFIGURACIÓN — pega aquí los datos de tu proyecto de Firebase
-//  (Consola de Firebase → ⚙️ Configuración del proyecto → Tus apps → Web)
+//  CONFIGURACIÓN DE LA APP
+//  Los datos de Firebase salen de: Consola de Firebase →
+//  ⚙️ Configuración del proyecto → Tus apps → Web.
 //
 //  Mientras apiKey diga "PEGA_AQUI", la app funciona en MODO PRUEBA:
-//  guarda todo solo en el navegador de ese dispositivo (sirve para probar).
+//  guarda todo solo en el navegador de ese dispositivo.
+//
+//  IMPORTANTE: cada línea "export const" debe conservar la palabra export.
 // ============================================================
 
-// For Firebase JS SDK v7.20.0 and later, measurementId is optional
 export const firebaseConfig = {
-  apiKey: "AIzaSyA4lJUVkUGuzy3ZPkqTWvEDgqLf6TUdsgk",
-  authDomain: "caducidadescine.firebaseapp.com",
-  projectId: "caducidadescine",
-  storageBucket: "caducidadescine.firebasestorage.app",
-  messagingSenderId: "615407345090",
-  appId: "1:615407345090:web:f64a56b7ed595c4fb24a5b",
-  measurementId: "G-4K4DL78RQ1"
+  apiKey: 'AIzaSyCHDmsSlH2s2gDX7-q-UOI6ZqIkOUsTnic',
+  authDomain: 'caducidadcine.firebaseapp.com',
+  projectId: 'caducidadcine',
+  storageBucket: 'caducidadcine.firebasestorage.app',
+  messagingSenderId: '946148668793',
+  appId: '1:946148668793:web:483bd7f5961caf43d92ba8',
 };
 
-// Los usuarios entran con un nombre corto (ej. "juan") y la app lo convierte
-// en juan@<este dominio>. En Firebase creas el usuario como juan@cine-cadereyta.app
+// Los usuarios entran con un nombre corto (ej. "juan"). En Firebase se crean
+// como juan@cine-cadereyta.app
 export const dominioUsuarios = 'cine-cadereyta.app';
 
 export const nombreSucursal = 'Cinépolis Sendero Cadereyta';
+
+// Usuarios que siempre son encargados (pueden importar, configurar y borrar).
+// Debe coincidir con la lista de firestore.rules.
+export const encargadosFijos = ['chawa'];

@@ -1,11 +1,50 @@
 rules_version = '2';
 // Reglas de seguridad de Firestore para la app de caducidades.
-// Solo los usuarios que tú creas en Firebase Authentication pueden leer y escribir.
+// - Solo usuarios creados en Firebase Authentication pueden entrar.
+// - "Encargado": importa reportes, configura productos, cambia roles y borra datos.
+// - "Colaborador": registra fechas, usa, mueve, da merma y liga códigos de barras.
+// Los encargados fijos van en la lista de abajo (deben coincidir con firebase-config.js).
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{coleccion}/{id} {
-      allow read, write: if request.auth != null
-        && coleccion in ['productos', 'lotes', 'stock', 'movimientos', 'importaciones'];
+    function dentro() {
+      return request.auth != null;
+    }
+    function perfil() {
+      return /databases/$(database)/documents/usuarios/$(request.auth.uid);
+    }
+    function jefe() {
+      return dentro() && (
+        request.auth.token.email in ['chawa@cine-cadereyta.app']
+        || (exists(perfil()) && get(perfil()).data.rol == 'encargado')
+      );
+    }
+
+    match /usuarios/{uid} {
+      allow read: if dentro();
+      allow create: if (dentro() && request.auth.uid == uid && request.resource.data.rol == 'colaborador') || jefe();
+      allow update, delete: if jefe();
+    }
+    match /productos/{id} {
+      allow read: if dentro();
+      allow create, delete: if jefe();
+      allow update: if jefe()
+        || (dentro() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['codigosBarras', 'actualizadoEn']));
+    }
+    match /lotes/{id} {
+      allow read, create, update: if dentro();
+      allow delete: if jefe();
+    }
+    match /stock/{id} {
+      allow read, update: if dentro();
+      allow create, delete: if jefe();
+    }
+    match /movimientos/{id} {
+      allow read, create: if dentro();
+      allow update, delete: if jefe();
+    }
+    match /importaciones/{id} {
+      allow read: if dentro();
+      allow write: if jefe();
     }
   }
 }

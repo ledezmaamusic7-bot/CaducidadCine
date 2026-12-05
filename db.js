@@ -1,192 +1,255 @@
-/*
- * db.js — Almacenamiento local con IndexedDB (TicketeoMex).
- * Se usa desde la página Y desde el service worker (importScripts),
- * por eso es un script clásico que expone `DespensaDB` en el ámbito global.
- *
- * - Cada usuario tiene su PROPIA base de datos: "despensa-db-<id del usuario>".
- *   Así, si dos personas usan el mismo celular, sus gastos nunca se mezclan.
- * - La sesión (token + datos del usuario) se guarda en "despensa-meta" para que
- *   el service worker también pueda sincronizar en segundo plano.
- *
- * Cada gasto: { id, descripcion, monto, categoria, tienda, fecha, foto?, actualizado, pendiente, eliminado? }
- */
-(function (global) {
-  'use strict';
+// Capa de datos. Dos modos con la misma interfaz:
+//  - "nube": Firebase (Auth + Firestore con caché offline), compartido entre dispositivos.
+//  - "local": localStorage, solo para probar en un dispositivo.
+import * as cfg from './firebase-config.js';
 
-  const DB_VERSION = 3;
-  const STORE = 'gastos';
-  const TICKETS = 'tickets';   // { id, foto, tienda, fecha, total } — un ticket puede tener varios gastos
-  const PRESUPUESTOS = 'presupuestos'; // { mes: 'AAAA-MM', monto, actualizado, pendiente }
-  const META_NOMBRE = 'despensa-meta';
+const FB = 'https://www.gstatic.com/firebasejs/10.12.2';
+const LOTE_MAX = 450; // Firestore permite 500 escrituras por lote
+const COLECCIONES = ['productos', 'lotes', 'stock', 'movimientos', 'importaciones'];
 
-  let nombreDB = null;
-  let conexion = null;
-  let conexionMeta = null;
+export const config = {
+  firebase: cfg.firebaseConfig,
+  dominio: cfg.dominioUsuarios || 'cine-cadereyta.app',
+  sucursal: cfg.nombreSucursal || '',
+  encargados: (cfg.encargadosFijos || []).map((u) => String(u).trim().toLowerCase()),
+};
 
-  function comoPromesa(req) {
-    return new Promise((resolve, reject) => {
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+/** Revisa firebase-config.js y devuelve un texto con el problema, o '' si está bien. */
+export function problemaConfig() {
+  const f = cfg.firebaseConfig;
+  if (!f) return 'En firebase-config.js falta la línea "export const firebaseConfig = {". Revisa que diga export al principio.';
+  if (/^PEGA/i.test(f.apiKey || '')) return '';
+  const faltan = ['apiKey', 'authDomain', 'projectId', 'appId'].filter((k) => !f[k]);
+  if (faltan.length) return `En firebase-config.js faltan estos datos: ${faltan.join(', ')}.`;
+  return '';
+}
+
+export const modoPrueba = () => !cfg.firebaseConfig || /^PEGA/i.test(cfg.firebaseConfig.apiKey || '');
+
+export function crearStore() {
+  const p = problemaConfig();
+  if (p) return Promise.reject(new Error(p));
+  return modoPrueba() ? crearStoreLocal() : crearStoreNube();
+}
+
+const nombreDe = (email) => String(email || '').split('@')[0];
+export const esEncargadoFijo = (email) => config.encargados.includes(nombreDe(email).toLowerCase());
+
+function base() {
+  const datos = { productos: {}, lotes: [], stock: [], movimientos: [], importaciones: [], usuarios: [], listo: false };
+  const subs = new Set();
+  let t = null;
+  const notificar = () => {
+    clearTimeout(t);
+    t = setTimeout(() => subs.forEach((fn) => fn(datos)), 40);
+  };
+  const suscribir = (fn) => { subs.add(fn); return () => subs.delete(fn); };
+  return { datos, notificar, suscribir };
+}
+
+const limpio = (o) => JSON.parse(JSON.stringify(o));
+const porFechaDesc = (a, b) => String(b.fecha || '').localeCompare(String(a.fecha || ''));
+
+// ------------------------------------------------------------ LOCAL
+function crearStoreLocal() {
+  const KEY = 'caducidades_cine_v2';
+  const b = base();
+  let db = {};
+  try { db = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { db = {}; }
+  for (const c of COLECCIONES) db[c] ||= {};
+
+  const refrescar = () => {
+    b.datos.productos = Object.fromEntries(Object.entries(db.productos).map(([id, p]) => [id, { ...p, codigo: p.codigo || id }]));
+    b.datos.lotes = Object.values(db.lotes).filter((l) => l.estado === 'activo');
+    b.datos.stock = Object.values(db.stock);
+    b.datos.movimientos = Object.values(db.movimientos).sort(porFechaDesc).slice(0, 400);
+    b.datos.importaciones = Object.values(db.importaciones).sort(porFechaDesc).slice(0, 30);
+    b.datos.usuarios = [{ id: 'local', nombre: 'Modo prueba', rol: 'encargado' }];
+    b.datos.listo = true;
+    b.notificar();
+  };
+
+  const store = {
+    modo: 'local',
+    usuario: { email: 'local', nombre: 'Modo prueba', rol: 'encargado', uid: 'local' },
+    datos: b.datos,
+    suscribir: b.suscribir,
+    onAuth(cb) { refrescar(); cb(store.usuario); },
+    async login() {},
+    async logout() {},
+    async cambiarRol() {},
+    async borrar(colecciones) {
+      let n = 0;
+      for (const c of colecciones) { n += Object.keys(db[c] || {}).length; db[c] = {}; }
+      localStorage.setItem(KEY, JSON.stringify(db));
+      refrescar();
+      return n;
+    },
+    async ejecutar(ops) {
+      for (const o of ops) {
+        const col = (db[o.col] ||= {});
+        const data = limpio(o.data);
+        if (o.op === 'set') col[o.id] = o.merge ? { ...(col[o.id] || {}), ...data, id: o.id } : { ...data, id: o.id };
+        else if (o.op === 'update' && col[o.id]) Object.assign(col[o.id], data);
+      }
+      try {
+        localStorage.setItem(KEY, JSON.stringify(db));
+      } catch {
+        throw new Error('No hay espacio en este navegador para guardar más datos.');
+      }
+      refrescar();
+      return { pendiente: false };
+    },
+  };
+  return Promise.resolve(store);
+}
+
+// ------------------------------------------------------------ NUBE (Firebase)
+async function crearStoreNube() {
+  const [{ initializeApp }, fs, au] = await Promise.all([
+    import(`${FB}/firebase-app.js`),
+    import(`${FB}/firebase-firestore.js`),
+    import(`${FB}/firebase-auth.js`),
+  ]);
+  const app = initializeApp(config.firebase);
+  let db;
+  try {
+    db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
+  } catch {
+    db = fs.getFirestore(app);
   }
+  const auth = au.getAuth(app);
+  const b = base();
+  let escuchas = [];
+  const cargados = new Set();
+  let avisarCambioUsuario = null;
 
-  function alTerminar(tx) {
-    return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-  }
+  const docs = (snap) => snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+  const marcar = (nombre) => { cargados.add(nombre); b.datos.listo = cargados.size >= 3; b.notificar(); };
+  const alError = (e) => { console.error(e); store.onError?.(e); };
 
-  /* ---------- Sesión ---------- */
+  const escuchar = () => {
+    dejar();
+    escuchas.push(fs.onSnapshot(fs.collection(db, 'productos'), (s) => {
+      b.datos.productos = Object.fromEntries(docs(s).map((p) => [p.id, { ...p, codigo: p.codigo || p.id }]));
+      marcar('productos');
+    }, alError));
+    escuchas.push(fs.onSnapshot(fs.query(fs.collection(db, 'lotes'), fs.where('estado', '==', 'activo')), (s) => {
+      b.datos.lotes = docs(s);
+      marcar('lotes');
+    }, alError));
+    escuchas.push(fs.onSnapshot(fs.collection(db, 'stock'), (s) => {
+      b.datos.stock = docs(s);
+      marcar('stock');
+    }, alError));
+    escuchas.push(fs.onSnapshot(fs.query(fs.collection(db, 'movimientos'), fs.orderBy('fecha', 'desc'), fs.limit(400)), (s) => {
+      b.datos.movimientos = docs(s);
+      b.notificar();
+    }, alError));
+    escuchas.push(fs.onSnapshot(fs.query(fs.collection(db, 'importaciones'), fs.orderBy('fecha', 'desc'), fs.limit(30)), (s) => {
+      b.datos.importaciones = docs(s);
+      b.notificar();
+    }, alError));
+    escuchas.push(fs.onSnapshot(fs.collection(db, 'usuarios'), (s) => {
+      b.datos.usuarios = docs(s);
+      const yo = b.datos.usuarios.find((u) => u.id === store.usuario?.uid);
+      const rol = esEncargadoFijo(store.usuario?.email) ? 'encargado' : (yo?.rol || 'colaborador');
+      if (store.usuario && rol !== store.usuario.rol) {
+        store.usuario.rol = rol;
+        avisarCambioUsuario?.(store.usuario);
+      }
+      b.notificar();
+    }, alError));
+  };
+  const dejar = () => { escuchas.forEach((u) => u()); escuchas = []; cargados.clear(); };
 
-  function abrirMeta() {
-    if (conexionMeta) return conexionMeta;
-    conexionMeta = new Promise((resolve, reject) => {
-      const req = indexedDB.open(META_NOMBRE, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore('kv');
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => { conexionMeta = null; reject(req.error); };
-    });
-    return conexionMeta;
-  }
-
-  async function leerSesion() {
-    const db = await abrirMeta();
-    return (await comoPromesa(db.transaction('kv').objectStore('kv').get('sesion'))) || null;
-  }
-
-  async function guardarSesion(sesion) {
-    const db = await abrirMeta();
-    const tx = db.transaction('kv', 'readwrite');
-    tx.objectStore('kv').put(sesion, 'sesion');
-    await alTerminar(tx);
-  }
-
-  async function borrarSesion() {
-    const db = await abrirMeta();
-    const tx = db.transaction('kv', 'readwrite');
-    tx.objectStore('kv').delete('sesion');
-    await alTerminar(tx);
-  }
-
-  /* ---------- Base de datos del usuario ---------- */
-
-  function cerrarConexion() {
-    if (conexion) conexion.then((db) => db.close()).catch(() => {});
-    conexion = null;
-  }
-
-  // Elige con qué usuario se trabaja.
-  function usar(userId) {
-    const nuevo = userId ? 'despensa-db-' + userId : null;
-    if (nuevo !== nombreDB) {
-      cerrarConexion();
-      nombreDB = nuevo;
+  // Crea el perfil del usuario la primera vez que entra.
+  async function asegurarPerfil(u) {
+    const ref = fs.doc(db, 'usuarios', u.uid);
+    const fijo = esEncargadoFijo(u.email);
+    try {
+      const snap = await fs.getDoc(ref);
+      if (snap.exists()) return fijo ? 'encargado' : (snap.data().rol || 'colaborador');
+      const rol = fijo ? 'encargado' : 'colaborador';
+      await fs.setDoc(ref, { nombre: nombreDe(u.email), email: u.email, rol, creadoEn: new Date().toISOString() });
+      return rol;
+    } catch (e) {
+      console.warn('perfil', e);
+      return fijo ? 'encargado' : 'colaborador';
     }
   }
 
-  function abrir() {
-    if (!nombreDB) return Promise.reject(new Error('No hay sesión iniciada.'));
-    if (conexion) return conexion;
-    conexion = new Promise((resolve, reject) => {
-      const req = indexedDB.open(nombreDB, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
-        if (!db.objectStoreNames.contains(TICKETS)) db.createObjectStore(TICKETS, { keyPath: 'id' });
-        if (!db.objectStoreNames.contains(PRESUPUESTOS)) db.createObjectStore(PRESUPUESTOS, { keyPath: 'mes' });
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => { conexion = null; reject(req.error); };
-    });
-    return conexion;
-  }
-
-  // Borra del celular todos los gastos de un usuario (al cerrar sesión).
-  function borrarDatosDe(userId) {
-    const nombre = 'despensa-db-' + userId;
-    if (nombre === nombreDB) cerrarConexion();
-    return new Promise((resolve) => {
-      const req = indexedDB.deleteDatabase(nombre);
-      req.onsuccess = req.onerror = req.onblocked = () => resolve();
-    });
-  }
-
-  async function todos() {
-    const db = await abrir();
-    return comoPromesa(db.transaction(STORE).objectStore(STORE).getAll());
-  }
-
-  async function obtener(id) {
-    const db = await abrir();
-    return comoPromesa(db.transaction(STORE).objectStore(STORE).get(id));
-  }
-
-  async function guardar(gasto) {
-    const db = await abrir();
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(gasto);
-    await alTerminar(tx);
-    return gasto;
-  }
-
-  async function guardarVarios(lista) {
-    if (!lista.length) return;
-    const db = await abrir();
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    lista.forEach((g) => store.put(g));
-    await alTerminar(tx);
-  }
-
-  async function guardarTicket(ticket) {
-    const db = await abrir();
-    const tx = db.transaction(TICKETS, 'readwrite');
-    tx.objectStore(TICKETS).put(ticket);
-    await alTerminar(tx);
-    return ticket;
-  }
-
-  async function tickets() {
-    const db = await abrir();
-    const lista = await comoPromesa(db.transaction(TICKETS).objectStore(TICKETS).getAll());
-    return new Map(lista.map((t) => [t.id, t]));
-  }
-
-  /* ---------- Presupuesto mensual ---------- */
-
-  async function presupuestos() {
-    const db = await abrir();
-    const lista = await comoPromesa(db.transaction(PRESUPUESTOS).objectStore(PRESUPUESTOS).getAll());
-    return new Map(lista.map((p) => [p.mes, p]));
-  }
-
-  async function obtenerPresupuesto(mes) {
-    const db = await abrir();
-    return (await comoPromesa(db.transaction(PRESUPUESTOS).objectStore(PRESUPUESTOS).get(mes))) || null;
-  }
-
-  async function guardarPresupuestos(lista) {
-    if (!lista.length) return;
-    const db = await abrir();
-    const tx = db.transaction(PRESUPUESTOS, 'readwrite');
-    lista.forEach((p) => tx.objectStore(PRESUPUESTOS).put(p));
-    await alTerminar(tx);
-  }
-
-  async function presupuestosPendientes() {
-    return [...(await presupuestos()).values()].filter((p) => p.pendiente);
-  }
-
-  async function pendientes() {
-    return (await todos()).filter((g) => g.pendiente);
-  }
-
-  global.DespensaDB = {
-    leerSesion, guardarSesion, borrarSesion,
-    usar, borrarDatosDe,
-    todos, obtener, guardar, guardarVarios, pendientes, guardarTicket, tickets,
-    presupuestos, obtenerPresupuesto, guardarPresupuestos, presupuestosPendientes
+  const store = {
+    modo: 'nube',
+    usuario: null,
+    datos: b.datos,
+    suscribir: b.suscribir,
+    onError: null,
+    onAuth(cb) {
+      avisarCambioUsuario = cb;
+      au.onAuthStateChanged(auth, async (u) => {
+        if (u) {
+          const rol = await asegurarPerfil(u);
+          store.usuario = { email: u.email, nombre: u.displayName || nombreDe(u.email), uid: u.uid, rol };
+          escuchar();
+        } else {
+          store.usuario = null;
+          dejar();
+        }
+        cb(store.usuario);
+      });
+    },
+    async login(usuario, pass) {
+      const u = usuario.trim().toLowerCase();
+      const email = u.includes('@') ? u : `${u}@${config.dominio}`;
+      await au.signInWithEmailAndPassword(auth, email, pass);
+    },
+    async logout() { await au.signOut(auth); },
+    async cambiarRol(uid, rol) {
+      await fs.updateDoc(fs.doc(db, 'usuarios', uid), { rol });
+    },
+    // Borra TODOS los documentos de las colecciones indicadas (para todos los usuarios).
+    async borrar(colecciones) {
+      if (!navigator.onLine) throw new Error('Necesitas internet para borrar los datos.');
+      let n = 0;
+      for (const c of colecciones) {
+        for (;;) {
+          const snap = await fs.getDocs(fs.query(fs.collection(db, c), fs.limit(LOTE_MAX)));
+          if (snap.empty) break;
+          const batch = fs.writeBatch(db);
+          snap.docs.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+          n += snap.size;
+        }
+      }
+      return n;
+    },
+    async ejecutar(ops) {
+      const commits = [];
+      for (let i = 0; i < ops.length; i += LOTE_MAX) {
+        const batch = fs.writeBatch(db);
+        for (const o of ops.slice(i, i + LOTE_MAX)) {
+          const ref = fs.doc(db, o.col, o.id);
+          if (o.op === 'set') batch.set(ref, limpio(o.data), o.merge ? { merge: true } : {});
+          else batch.update(ref, limpio(o.data));
+        }
+        commits.push(batch.commit());
+      }
+      const todo = Promise.all(commits);
+      // Sin internet, Firestore guarda en el dispositivo y sincroniza después:
+      // no esperamos más de 3 s a la confirmación del servidor.
+      const r = await Promise.race([
+        todo.then(() => 'ok'),
+        new Promise((res) => setTimeout(() => res(navigator.onLine ? 'espera' : 'pendiente'), 3000)),
+      ]);
+      if (r === 'espera') {
+        // Con internet, un rechazo (p. ej. sin permiso) se muestra en cuanto llegue.
+        todo.catch(alError);
+        return { pendiente: true };
+      }
+      if (r === 'pendiente') todo.catch(alError);
+      return { pendiente: r === 'pendiente' };
+    },
   };
-})(self);
+  return store;
+}
