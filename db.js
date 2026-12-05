@@ -79,6 +79,8 @@ function crearStoreLocal() {
     async logout() {},
     async cambiarRol() {},
     async crearUsuario() { throw new Error('En modo prueba no se pueden crear usuarios.'); },
+    async restablecerContrasena() { throw new Error('En modo prueba no hay contraseñas.'); },
+    async cambiarMiContrasena() {},
     async borrar(colecciones) {
       let n = 0;
       for (const c of colecciones) { n += Object.keys(db[c] || {}).length; db[c] = {}; }
@@ -120,6 +122,12 @@ async function crearStoreNube() {
     db = fs.getFirestore(app);
   }
   const auth = au.getAuth(app);
+  // Solo para pruebas en la computadora: http://localhost/?emulador
+  const emulador = location.hostname === 'localhost' && new URLSearchParams(location.search).has('emulador');
+  if (emulador) {
+    fs.connectFirestoreEmulator(db, '127.0.0.1', 8080);
+    au.connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  }
   const b = base();
   let escuchas = [];
   const cargados = new Set();
@@ -154,7 +162,7 @@ async function crearStoreNube() {
     escuchas.push(fs.onSnapshot(fs.collection(db, 'usuarios'), (s) => {
       b.datos.usuarios = docs(s);
       const yo = b.datos.usuarios.find((u) => u.id === store.usuario?.uid);
-      const rol = esEncargadoFijo(store.usuario?.email) ? 'encargado' : (yo?.rol || 'colaborador');
+      const rol = yo?.rol === 'baja' ? 'baja' : esEncargadoFijo(store.usuario?.email) ? 'encargado' : (yo?.rol || store.usuario?.rol || 'colaborador');
       if (store.usuario && rol !== store.usuario.rol) {
         store.usuario.rol = rol;
         avisarCambioUsuario?.(store.usuario);
@@ -164,19 +172,42 @@ async function crearStoreNube() {
   };
   const dejar = () => { escuchas.forEach((u) => u()); escuchas = []; cargados.clear(); };
 
-  // Crea el perfil del usuario la primera vez que entra.
-  async function asegurarPerfil(u) {
+  // Lee (o crea la primera vez) el perfil del usuario.
+  async function leerPerfil(u) {
     const ref = fs.doc(db, 'usuarios', u.uid);
     const fijo = esEncargadoFijo(u.email);
     try {
       const snap = await fs.getDoc(ref);
-      if (snap.exists()) return fijo ? 'encargado' : (snap.data().rol || 'colaborador');
+      if (snap.exists()) {
+        const d = snap.data();
+        const rol = d.rol === 'baja' ? 'baja' : fijo ? 'encargado' : (d.rol || 'colaborador');
+        return { nombre: d.nombre || nombreDe(u.email), rol, debeCambiar: Boolean(d.debeCambiar) };
+      }
       const rol = fijo ? 'encargado' : 'colaborador';
       await fs.setDoc(ref, { nombre: nombreDe(u.email), email: u.email, rol, creadoEn: new Date().toISOString() });
-      return rol;
+      return { nombre: nombreDe(u.email), rol, debeCambiar: false };
     } catch (e) {
       console.warn('perfil', e);
-      return fijo ? 'encargado' : 'colaborador';
+      return { nombre: nombreDe(u.email), rol: fijo ? 'encargado' : 'colaborador', debeCambiar: false };
+    }
+  }
+
+  // Crea una cuenta de acceso sin cerrar la sesión del encargado (usa una conexión temporal).
+  async function crearCuentaAuth(email, pass) {
+    const temporal = initializeApp(config.firebase, `alta-${Date.now()}`);
+    const authTemporal = au.getAuth(temporal);
+    if (emulador) au.connectAuthEmulator(authTemporal, 'http://127.0.0.1:9099', { disableWarnings: true });
+    try {
+      const cred = await au.createUserWithEmailAndPassword(authTemporal, email, pass);
+      await au.signOut(authTemporal);
+      return cred.user.uid;
+    } catch (e) {
+      const c = e.code || '';
+      if (c.includes('weak-password')) throw new Error('La contraseña debe tener al menos 6 caracteres.');
+      if (c.includes('invalid-email')) throw new Error('El usuario solo puede llevar letras, números, punto o guion.');
+      throw e;
+    } finally {
+      deleteApp(temporal).catch(() => {});
     }
   }
 
@@ -190,9 +221,9 @@ async function crearStoreNube() {
       avisarCambioUsuario = cb;
       au.onAuthStateChanged(auth, async (u) => {
         if (u) {
-          const rol = await asegurarPerfil(u);
-          store.usuario = { email: u.email, nombre: u.displayName || nombreDe(u.email), uid: u.uid, rol };
-          escuchar();
+          const perfil = await leerPerfil(u);
+          store.usuario = { email: u.email, uid: u.uid, ...perfil };
+          if (!perfil.debeCambiar && perfil.rol !== 'baja') escuchar();
         } else {
           store.usuario = null;
           dejar();
@@ -202,35 +233,69 @@ async function crearStoreNube() {
     },
     async login(usuario, pass) {
       const u = usuario.trim().toLowerCase();
-      const email = u.includes('@') ? u : `${u}@${config.dominio}`;
+      let email = u.includes('@') ? u : `${u}@${config.dominio}`;
+      if (!u.includes('@')) {
+        // Si al usuario se le restableció la contraseña, su cuenta actual está en "cuentas".
+        try {
+          const c = await fs.getDoc(fs.doc(db, 'cuentas', u));
+          if (c.exists() && c.data().email) email = c.data().email;
+        } catch (e) { console.warn('cuentas', e); }
+      }
       await au.signInWithEmailAndPassword(auth, email, pass);
     },
     async logout() { await au.signOut(auth); },
+    // La persona pone su contraseña propia (primera vez o después de un restablecimiento).
+    async cambiarMiContrasena(nueva) {
+      const u = auth.currentUser;
+      if (!u) throw new Error('La sesión se cerró. Vuelve a entrar.');
+      try {
+        await au.updatePassword(u, nueva);
+      } catch (e) {
+        if ((e.code || '').includes('requires-recent-login')) throw new Error('Por seguridad, sal y vuelve a entrar con la contraseña temporal.');
+        if ((e.code || '').includes('weak-password')) throw new Error('La contraseña debe tener al menos 6 caracteres.');
+        throw e;
+      }
+      await fs.updateDoc(fs.doc(db, 'usuarios', u.uid), { debeCambiar: false, cambioEn: new Date().toISOString() });
+      store.usuario.debeCambiar = false;
+      escuchar();
+    },
     async cambiarRol(uid, rol) {
       await fs.updateDoc(fs.doc(db, 'usuarios', uid), { rol });
     },
-    // Crea una cuenta nueva sin cerrar la sesión del encargado (usa una segunda conexión temporal).
     async crearUsuario(nombre, pass, rol) {
       if (!navigator.onLine) throw new Error('Necesitas internet para agregar personas.');
       const n = String(nombre).trim().toLowerCase();
+      const yaHay = b.datos.usuarios.some((x) => x.nombre === n && !x.reemplazadoPor);
+      if (yaHay || (await fs.getDoc(fs.doc(db, 'cuentas', n))).exists()) throw new Error(`Ya existe una persona con el usuario “${n}”.`);
       const email = `${n}@${config.dominio}`;
-      const temporal = initializeApp(config.firebase, `alta-${Date.now()}`);
-      const authTemporal = au.getAuth(temporal);
+      let uid;
       try {
-        const cred = await au.createUserWithEmailAndPassword(authTemporal, email, pass);
-        await fs.setDoc(fs.doc(db, 'usuarios', cred.user.uid), {
-          nombre: n, email, rol, creadoEn: new Date().toISOString(), creadoPor: store.usuario?.nombre || '',
-        });
-        await au.signOut(authTemporal);
+        uid = await crearCuentaAuth(email, pass);
       } catch (e) {
-        const c = e.code || '';
-        if (c.includes('email-already-in-use')) throw new Error(`Ya existe una persona con el usuario “${n}”.`);
-        if (c.includes('weak-password')) throw new Error('La contraseña debe tener al menos 6 caracteres.');
-        if (c.includes('invalid-email')) throw new Error('El nombre de usuario solo puede llevar letras, números, punto o guion.');
+        if ((e.code || '').includes('email-already-in-use')) throw new Error(`Ya existe una persona con el usuario “${n}”.`);
         throw e;
-      } finally {
-        deleteApp(temporal).catch(() => {});
       }
+      const ahora = new Date().toISOString();
+      const batch = fs.writeBatch(db);
+      batch.set(fs.doc(db, 'usuarios', uid), { nombre: n, email, rol, debeCambiar: true, creadoEn: ahora, creadoPor: store.usuario?.nombre || '' });
+      batch.set(fs.doc(db, 'cuentas', n), { email, uid, actualizadoEn: ahora });
+      await batch.commit();
+    },
+    // Firebase no deja a un encargado cambiar la contraseña de otra cuenta sin un servidor,
+    // así que se crea una cuenta nueva con la contraseña temporal y la anterior queda sin acceso.
+    async restablecerContrasena(uidViejo, pass) {
+      if (!navigator.onLine) throw new Error('Necesitas internet para restablecer contraseñas.');
+      const viejo = b.datos.usuarios.find((x) => x.id === uidViejo);
+      if (!viejo) throw new Error('No encontré a esa persona.');
+      const n = viejo.nombre;
+      const email = `${n}.${Date.now().toString(36)}@${config.dominio}`;
+      const uid = await crearCuentaAuth(email, pass);
+      const ahora = new Date().toISOString();
+      const batch = fs.writeBatch(db);
+      batch.set(fs.doc(db, 'usuarios', uid), { nombre: n, email, rol: viejo.rol === 'baja' ? 'colaborador' : (viejo.rol || 'colaborador'), debeCambiar: true, creadoEn: viejo.creadoEn || ahora, restablecidoEn: ahora, creadoPor: store.usuario?.nombre || '' });
+      batch.update(fs.doc(db, 'usuarios', uidViejo), { rol: 'baja', reemplazadoPor: uid });
+      batch.set(fs.doc(db, 'cuentas', n), { email, uid, actualizadoEn: ahora });
+      await batch.commit();
     },
     // Borra TODOS los documentos de las colecciones indicadas (para todos los usuarios).
     async borrar(colecciones) {

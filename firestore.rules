@@ -25,7 +25,19 @@ service cloud.firestore {
     match /usuarios/{uid} {
       allow read: if dentro();
       allow create: if (dentro() && request.auth.uid == uid && request.resource.data.rol == 'colaborador') || jefe();
-      allow update, delete: if jefe();
+      // Cada quien puede marcar que ya puso su contraseña propia; lo demás solo un encargado.
+      allow update: if jefe()
+        || (dentro() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['debeCambiar', 'cambioEn'])
+            && request.resource.data.debeCambiar == false);
+      allow delete: if jefe();
+    }
+    // Usuario corto -> cuenta actual (cambia cuando un encargado restablece la contraseña).
+    // Se lee antes de entrar, por eso no pide sesión; solo guarda el correo interno.
+    match /cuentas/{nombre} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if jefe();
     }
     match /productos/{id} {
       allow read: if activo();

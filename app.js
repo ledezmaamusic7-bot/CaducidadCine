@@ -627,7 +627,7 @@ function vHistorial() {
     </div>
     <label>Rol<select id="u-rol"><option value="colaborador">Colaborador</option><option value="encargado">Encargado</option></select></label>
     <button class="btn" type="submit">Agregar</button>
-    <p class="ayuda">La persona entra con ese usuario y contraseña. Pásale los datos en persona o por mensaje privado.</p>
+    <p class="ayuda">Es una contraseña temporal: la primera vez que la persona entre, la app le pedirá poner una propia. Pásale los datos en persona o por mensaje privado.</p>
   </form>
   <section class="tarjeta zona-roja">
     <h3>Empezar de cero</h3>
@@ -656,13 +656,14 @@ function refrescarHistorial() {
 function refrescarEquipo() {
   const box = $('#equipo');
   if (!box) return;
-  const us = [...(D.usuarios || [])].sort((a, b) => String(a.nombre).localeCompare(String(b.nombre)));
+  const us = (D.usuarios || []).filter((u) => !u.reemplazadoPor).sort((a, b) => String(a.nombre).localeCompare(String(b.nombre)));
   if (!us.length) { box.innerHTML = '<p class="vacio">Todavía nadie ha entrado.</p>'; return; }
   box.innerHTML = `<div class="movs">${us.map((u) => {
     const fijo = config.encargados.includes(String(u.nombre || '').toLowerCase());
     const yo = u.id === store.usuario.uid;
     return `<div class="mov equipo-f">
-      <span class="mov-d"><b>${esc(u.nombre || u.email || u.id)}</b><small>${esc(u.email || '')}${yo ? ' · tú' : ''}</small></span>
+      <span class="mov-d"><b>${esc(u.nombre || u.email || u.id)}</b><small>${yo ? 'tú' : ''}${u.debeCambiar ? `${yo ? ' · ' : ''}falta que cambie su contraseña` : ''}</small>
+        ${!yo && store.modo === 'nube' ? `<button type="button" class="link" data-accion="restablecer" data-id="${esc(u.id)}">🔑 Restablecer contraseña</button>` : ''}</span>
       <span>${fijo || yo || store.modo === 'local'
         ? `<span class="mini">${u.rol === 'encargado' || fijo ? 'Encargado' : 'Colaborador'}</span>`
         : `<select data-rol="${esc(u.id)}">${[['colaborador', 'Colaborador'], ['encargado', 'Encargado'], ['baja', 'Sin acceso']].map(([v, t]) => `<option value="${v}" ${(u.rol || 'colaborador') === v ? 'selected' : ''}>${t}</option>`).join('')}</select>`}</span>
@@ -930,6 +931,20 @@ const ACCIONES = {
     if (await guardar(ops, 'Código quitado')) setTimeout(() => dialogoProducto(d.codigo), 150);
   },
   'f-etiqueta': (d) => formEtiqueta(d.id),
+  restablecer: (d) => {
+    if (!jefe()) return toast(SOLO_JEFE, 'error');
+    const u = D.usuarios.find((x) => x.id === d.id);
+    if (!u) return;
+    dialogo(`<h3>Restablecer contraseña de ${esc(u.nombre)}</h3>
+      <form id="form-restablecer" class="form" data-id="${esc(u.id)}">
+        <p class="ayuda">Escribe una contraseña temporal y pásasela a ${esc(u.nombre)}. Al entrar, la app le pedirá poner una propia. Su contraseña anterior deja de funcionar. Su historial no se pierde.</p>
+        <label>Contraseña temporal<input id="r-pass" type="text" minlength="6" autocomplete="off" required placeholder="Mínimo 6 caracteres"></label>
+        <div class="acciones">
+          <button type="button" class="btn sec" data-accion="cerrar">Cancelar</button>
+          <button type="submit" class="btn">Restablecer</button>
+        </div>
+      </form>`);
+  },
   'resumen-dia': () => dialogoResumenDia(),
   'ver-urgentes': () => { cerrarDialogo(); if (E.vista !== 'inicio') ir('inicio'); E.nivel = null; E.buscar = ''; if ($('#buscar')) $('#buscar').value = ''; refrescarInicio(); },
   'cancelar-imp': () => { E.importacion = null; $('#vista-previa').innerHTML = ''; $('#archivo').value = ''; },
@@ -1007,6 +1022,25 @@ document.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const usuario = store.usuario.nombre;
   if (f.id === 'form-prod') return guardarProducto(f);
+  if (f.id === 'form-restablecer') {
+    if (!jefe()) return toast(SOLO_JEFE, 'error');
+    const pass = $('#r-pass').value;
+    if (pass.length < 6) return toast('La contraseña debe tener al menos 6 caracteres.', 'error');
+    const btn = $('button[type=submit]', f);
+    btn.disabled = true;
+    btn.textContent = 'Restableciendo…';
+    try {
+      await store.restablecerContrasena(f.dataset.id, pass);
+      cerrarDialogo();
+      toast('Listo. Pásale la contraseña temporal; al entrar le pedirá cambiarla.', 'ok');
+    } catch (e) {
+      console.error(e);
+      toast(`No se pudo restablecer: ${e.message || e}`, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Restablecer';
+    }
+    return;
+  }
   if (f.id === 'form-persona') {
     if (!jefe()) return toast(SOLO_JEFE, 'error');
     const nombre = $('#u-nombre').value.trim().toLowerCase();
@@ -1091,6 +1125,9 @@ $('#dlg').addEventListener('close', () => { escaneoActual?.cancelar(); escaneoAc
 // ------------------------------------------------------------ login y arranque
 function pantallaLogin(error = '') {
   $('#app').classList.add('sin-sesion');
+  $('#usuario').innerHTML = '';
+  $('#vista').innerHTML = '';
+  cerrarDialogo();
   $('#login').innerHTML = `
   <form id="form-login" class="tarjeta form login">
     <img src="icon-192.png" alt="" width="72" height="72">
@@ -1116,12 +1153,54 @@ function pantallaLogin(error = '') {
   }, true);
 }
 
+function pantallaCambioContrasena(error = '') {
+  $('#app').classList.add('sin-sesion');
+  $('#login').innerHTML = `
+  <form id="form-cambio" class="tarjeta form login">
+    <img src="icon-192.png" alt="" width="72" height="72">
+    <h1>Hola, ${esc(store.usuario.nombre)}</h1>
+    <p class="ayuda">Entraste con una contraseña temporal. Pon una contraseña tuya para continuar. Solo tú la vas a saber.</p>
+    <label>Contraseña nueva<input id="c-pass" type="password" autocomplete="new-password" minlength="6" required></label>
+    <label>Repítela<input id="c-pass2" type="password" autocomplete="new-password" minlength="6" required></label>
+    ${error ? `<p class="error">${esc(error)}</p>` : ''}
+    <button class="btn grande" type="submit">Guardar y entrar</button>
+    <button class="link" type="button" data-accion="salir">Salir</button>
+  </form>`;
+  $('#form-cambio').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const a = $('#c-pass').value;
+    if (a.length < 6) return pantallaCambioContrasena('La contraseña debe tener al menos 6 caracteres.');
+    if (a !== $('#c-pass2').value) return pantallaCambioContrasena('Las dos contraseñas no coinciden.');
+    const b = $('#form-cambio button[type=submit]');
+    b.disabled = true;
+    b.textContent = 'Guardando…';
+    try {
+      await store.cambiarMiContrasena(a);
+      toast('Contraseña guardada', 'ok');
+      entrar(store.usuario);
+    } catch (e) {
+      console.error(e);
+      pantallaCambioContrasena(e.message || String(e));
+    }
+  }, true);
+}
+
 function actualizarConexion() {
   $('#conexion').className = navigator.onLine ? 'en-linea' : 'sin-linea';
   $('#conexion').textContent = navigator.onLine ? '' : 'Sin conexión · los cambios se guardan y se sincronizan después';
 }
 
 let mensajeSalida = '';
+function entrar(u) {
+  $('#app').classList.remove('sin-sesion');
+  $('#login').innerHTML = '';
+  $('#usuario').innerHTML = `${esc(u.nombre)}<small>${jefe() ? 'Encargado' : 'Colaborador'}</small>${store.modo === 'nube' ? ' <button class="link" data-accion="salir">Salir</button>' : ''}`;
+  const h = location.hash.slice(1);
+  E.vista = VISTAS[h] && (!VISTAS[h].soloJefe || jefe()) ? h : 'inicio';
+  render();
+}
+
 async function iniciar() {
   $('#arranque')?.remove();
   $('#sucursal').textContent = nombreSucursal;
@@ -1140,17 +1219,13 @@ async function iniciar() {
   store.onAuth((u) => {
     if (!u) { pantallaLogin(mensajeSalida); mensajeSalida = ''; return; }
     if (u.rol === 'baja') {
-      mensajeSalida = 'Tu acceso a la app fue retirado. Habla con un encargado.';
+      mensajeSalida = 'Tu acceso a la app fue retirado, o tu contraseña fue restablecida. Habla con un encargado.';
       $('#app').classList.add('sin-sesion');
       store.logout();
       return;
     }
-    $('#app').classList.remove('sin-sesion');
-    $('#login').innerHTML = '';
-    $('#usuario').innerHTML = `${esc(u.nombre)}<small>${jefe() ? 'Encargado' : 'Colaborador'}</small>${store.modo === 'nube' ? ' <button class="link" data-accion="salir">Salir</button>' : ''}`;
-    const h = location.hash.slice(1);
-    E.vista = VISTAS[h] && (!VISTAS[h].soloJefe || jefe()) ? h : 'inicio';
-    render();
+    if (u.debeCambiar) return pantallaCambioContrasena();
+    entrar(u);
   });
   window.addEventListener('online', actualizarConexion);
   window.addEventListener('offline', actualizarConexion);
