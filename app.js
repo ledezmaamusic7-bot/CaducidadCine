@@ -616,20 +616,7 @@ function vHistorial() {
   <div id="merma-mes"></div>
   <div class="buscador"><select id="tipo-mov"><option value="">Todos los movimientos</option>${Object.entries(TIPOS).map(([k, v]) => `<option value="${k}" ${E.tipoMov === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
   <div id="lista-mov"></div>
-  ${jefe() ? `<section class="encabezado-vista"><h3>Equipo</h3></section>
-  <p class="ayuda"><b>Colaborador:</b> registra fechas, usa, mueve y da merma. <b>Encargado:</b> además importa el reporte, configura productos, agrega personas y puede borrar datos. <b>Sin acceso:</b> ya no puede entrar.</p>
-  <div id="equipo"></div>
-  <form id="form-persona" class="tarjeta form">
-    <h4>Agregar persona</h4>
-    <div class="fila">
-      <label>Usuario<input id="u-nombre" placeholder="Ej. juan" autocapitalize="none" autocomplete="off" required></label>
-      <label>Contraseña<input id="u-pass" type="text" minlength="6" placeholder="Mínimo 6 caracteres" autocomplete="off" required></label>
-    </div>
-    <label>Rol<select id="u-rol"><option value="colaborador">Colaborador</option><option value="encargado">Encargado</option></select></label>
-    <button class="btn" type="submit">Agregar</button>
-    <p class="ayuda">Es una contraseña temporal: la primera vez que la persona entre, la app le pedirá poner una propia. Pásale los datos en persona o por mensaje privado.</p>
-  </form>
-  <section class="tarjeta zona-roja">
+  ${jefe() ? `  <section class="tarjeta zona-roja">
     <h3>Empezar de cero</h3>
     <p class="ayuda">Borra los datos de la app <b>para todos los usuarios</b>. No se puede deshacer; si quieres respaldo, descarga antes los Excel de arriba.</p>
     <button class="btn rojo" data-accion="reiniciar">Borrar datos…</button>
@@ -650,7 +637,24 @@ function refrescarHistorial() {
       <span class="mov-u">${esc(m.usuario || '')}<small>${esc(fechaHora(m.fecha))}</small></span>
     </div>`;
   }).join('')}</div>`;
-  refrescarEquipo();
+}
+
+function vEquipo() {
+  return `
+  <section class="encabezado-vista"><h2>Equipo</h2></section>
+  <p class="ayuda"><b>Colaborador:</b> registra fechas, usa, mueve y da merma. <b>Encargado:</b> además importa el reporte, configura productos, agrega personas y puede borrar datos. <b>Sin acceso:</b> ya no puede entrar.</p>
+  <div id="equipo"></div>
+  <form id="form-persona" class="tarjeta form">
+    <h4>Agregar persona</h4>
+    <div class="fila">
+      <label>Usuario<input id="u-nombre" placeholder="Ej. juan" autocapitalize="none" autocomplete="off" required></label>
+      <label>Contraseña<input id="u-pass" type="text" minlength="6" placeholder="Mínimo 6 caracteres" autocomplete="off" required></label>
+    </div>
+    <label>Rol<select id="u-rol"><option value="colaborador">Colaborador</option><option value="encargado">Encargado</option></select></label>
+    <button class="btn" type="submit">Agregar</button>
+    <p class="ayuda">Es una contraseña temporal: la primera vez que la persona entre, la app le pedirá poner una propia. Pásale los datos en persona o por mensaje privado.</p>
+  </form>
+`;
 }
 
 function refrescarEquipo() {
@@ -843,6 +847,7 @@ const VISTAS = {
   productos: { titulo: 'Productos', icono: '📦', render: vProductos, refrescar: refrescarProductos },
   importar: { titulo: 'Importar', icono: '📄', render: vImportar, refrescar: refrescarImportar, soloJefe: true },
   historial: { titulo: 'Historial', icono: '🕘', render: vHistorial, refrescar: refrescarHistorial },
+  equipo: { titulo: 'Equipo', icono: '👥', render: vEquipo, refrescar: refrescarEquipo, soloJefe: true },
 };
 const vistasVisibles = () => Object.entries(VISTAS).filter(([, v]) => !v.soloJefe || jefe());
 
