@@ -617,8 +617,18 @@ function vHistorial() {
   <div class="buscador"><select id="tipo-mov"><option value="">Todos los movimientos</option>${Object.entries(TIPOS).map(([k, v]) => `<option value="${k}" ${E.tipoMov === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
   <div id="lista-mov"></div>
   ${jefe() ? `<section class="encabezado-vista"><h3>Equipo</h3></section>
-  <p class="ayuda">Quien entra por primera vez queda como <b>colaborador</b> (registra fechas, usa, mueve y da merma). Los <b>encargados</b> además importan el reporte, configuran productos y pueden borrar datos. Los usuarios nuevos se crean en Firebase → Authentication.</p>
+  <p class="ayuda"><b>Colaborador:</b> registra fechas, usa, mueve y da merma. <b>Encargado:</b> además importa el reporte, configura productos, agrega personas y puede borrar datos. <b>Sin acceso:</b> ya no puede entrar.</p>
   <div id="equipo"></div>
+  <form id="form-persona" class="tarjeta form">
+    <h4>Agregar persona</h4>
+    <div class="fila">
+      <label>Usuario<input id="u-nombre" placeholder="Ej. juan" autocapitalize="none" autocomplete="off" required></label>
+      <label>Contraseña<input id="u-pass" type="text" minlength="6" placeholder="Mínimo 6 caracteres" autocomplete="off" required></label>
+    </div>
+    <label>Rol<select id="u-rol"><option value="colaborador">Colaborador</option><option value="encargado">Encargado</option></select></label>
+    <button class="btn" type="submit">Agregar</button>
+    <p class="ayuda">La persona entra con ese usuario y contraseña. Pásale los datos en persona o por mensaje privado.</p>
+  </form>
   <section class="tarjeta zona-roja">
     <h3>Empezar de cero</h3>
     <p class="ayuda">Borra los datos de la app <b>para todos los usuarios</b>. No se puede deshacer; si quieres respaldo, descarga antes los Excel de arriba.</p>
@@ -655,7 +665,7 @@ function refrescarEquipo() {
       <span class="mov-d"><b>${esc(u.nombre || u.email || u.id)}</b><small>${esc(u.email || '')}${yo ? ' · tú' : ''}</small></span>
       <span>${fijo || yo || store.modo === 'local'
         ? `<span class="mini">${u.rol === 'encargado' || fijo ? 'Encargado' : 'Colaborador'}</span>`
-        : `<select data-rol="${esc(u.id)}"><option value="colaborador" ${u.rol !== 'encargado' ? 'selected' : ''}>Colaborador</option><option value="encargado" ${u.rol === 'encargado' ? 'selected' : ''}>Encargado</option></select>`}</span>
+        : `<select data-rol="${esc(u.id)}">${[['colaborador', 'Colaborador'], ['encargado', 'Encargado'], ['baja', 'Sin acceso']].map(([v, t]) => `<option value="${v}" ${(u.rol || 'colaborador') === v ? 'selected' : ''}>${t}</option>`).join('')}</select>`}</span>
     </div>`;
   }).join('')}</div>`;
 }
@@ -997,6 +1007,27 @@ document.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const usuario = store.usuario.nombre;
   if (f.id === 'form-prod') return guardarProducto(f);
+  if (f.id === 'form-persona') {
+    if (!jefe()) return toast(SOLO_JEFE, 'error');
+    const nombre = $('#u-nombre').value.trim().toLowerCase();
+    const pass = $('#u-pass').value;
+    if (!/^[a-z0-9._-]+$/.test(nombre)) return toast('El usuario solo puede llevar letras sin acento, números, punto o guion (sin espacios).', 'error');
+    if (pass.length < 6) return toast('La contraseña debe tener al menos 6 caracteres.', 'error');
+    const btn = $('button[type=submit]', f);
+    btn.disabled = true;
+    btn.textContent = 'Agregando…';
+    try {
+      await store.crearUsuario(nombre, pass, $('#u-rol').value);
+      toast(`Listo: ${nombre} ya puede entrar.`, 'ok');
+      f.reset();
+    } catch (e) {
+      console.error(e);
+      toast(`No se pudo agregar: ${e.message || e}`, 'error');
+    }
+    btn.disabled = false;
+    btn.textContent = 'Agregar';
+    return;
+  }
   if (f.id === 'form-etiqueta') {
     const l = D.lotes.find((x) => x.id === f.dataset.id);
     if (!l) return toast('Ese lote ya no existe.', 'error');
@@ -1090,6 +1121,7 @@ function actualizarConexion() {
   $('#conexion').textContent = navigator.onLine ? '' : 'Sin conexión · los cambios se guardan y se sincronizan después';
 }
 
+let mensajeSalida = '';
 async function iniciar() {
   $('#arranque')?.remove();
   $('#sucursal').textContent = nombreSucursal;
@@ -1106,7 +1138,13 @@ async function iniciar() {
   if (store.modo === 'local') $('#modo').innerHTML = '<span class="modo-prueba">Modo prueba: los datos solo se guardan en este dispositivo</span>';
   store.suscribir(alCambiarDatos);
   store.onAuth((u) => {
-    if (!u) return pantallaLogin();
+    if (!u) { pantallaLogin(mensajeSalida); mensajeSalida = ''; return; }
+    if (u.rol === 'baja') {
+      mensajeSalida = 'Tu acceso a la app fue retirado. Habla con un encargado.';
+      $('#app').classList.add('sin-sesion');
+      store.logout();
+      return;
+    }
     $('#app').classList.remove('sin-sesion');
     $('#login').innerHTML = '';
     $('#usuario').innerHTML = `${esc(u.nombre)}<small>${jefe() ? 'Encargado' : 'Colaborador'}</small>${store.modo === 'nube' ? ' <button class="link" data-accion="salir">Salir</button>' : ''}`;

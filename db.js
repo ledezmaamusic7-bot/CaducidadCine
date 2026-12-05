@@ -78,6 +78,7 @@ function crearStoreLocal() {
     async login() {},
     async logout() {},
     async cambiarRol() {},
+    async crearUsuario() { throw new Error('En modo prueba no se pueden crear usuarios.'); },
     async borrar(colecciones) {
       let n = 0;
       for (const c of colecciones) { n += Object.keys(db[c] || {}).length; db[c] = {}; }
@@ -106,7 +107,7 @@ function crearStoreLocal() {
 
 // ------------------------------------------------------------ NUBE (Firebase)
 async function crearStoreNube() {
-  const [{ initializeApp }, fs, au] = await Promise.all([
+  const [{ initializeApp, deleteApp }, fs, au] = await Promise.all([
     import(`${FB}/firebase-app.js`),
     import(`${FB}/firebase-firestore.js`),
     import(`${FB}/firebase-auth.js`),
@@ -207,6 +208,29 @@ async function crearStoreNube() {
     async logout() { await au.signOut(auth); },
     async cambiarRol(uid, rol) {
       await fs.updateDoc(fs.doc(db, 'usuarios', uid), { rol });
+    },
+    // Crea una cuenta nueva sin cerrar la sesión del encargado (usa una segunda conexión temporal).
+    async crearUsuario(nombre, pass, rol) {
+      if (!navigator.onLine) throw new Error('Necesitas internet para agregar personas.');
+      const n = String(nombre).trim().toLowerCase();
+      const email = `${n}@${config.dominio}`;
+      const temporal = initializeApp(config.firebase, `alta-${Date.now()}`);
+      const authTemporal = au.getAuth(temporal);
+      try {
+        const cred = await au.createUserWithEmailAndPassword(authTemporal, email, pass);
+        await fs.setDoc(fs.doc(db, 'usuarios', cred.user.uid), {
+          nombre: n, email, rol, creadoEn: new Date().toISOString(), creadoPor: store.usuario?.nombre || '',
+        });
+        await au.signOut(authTemporal);
+      } catch (e) {
+        const c = e.code || '';
+        if (c.includes('email-already-in-use')) throw new Error(`Ya existe una persona con el usuario “${n}”.`);
+        if (c.includes('weak-password')) throw new Error('La contraseña debe tener al menos 6 caracteres.');
+        if (c.includes('invalid-email')) throw new Error('El nombre de usuario solo puede llevar letras, números, punto o guion.');
+        throw e;
+      } finally {
+        deleteApp(temporal).catch(() => {});
+      }
     },
     // Borra TODOS los documentos de las colecciones indicadas (para todos los usuarios).
     async borrar(colecciones) {

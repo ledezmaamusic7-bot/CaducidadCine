@@ -15,9 +15,9 @@ App web instalable (PC y celular) para controlar caducidades y **PEPS** en la du
 | Rol | Puede |
 |---|---|
 | Colaborador | Registrar fechas, usar, mover, dar merma, imprimir etiquetas, ligar códigos de barras |
-| Encargado | Todo lo anterior + importar el PDF, configurar productos, cambiar roles y borrar datos |
+| Encargado | Todo lo anterior + importar el PDF, configurar productos, agregar personas, cambiar roles o quitar acceso, y borrar datos |
 
-Quien entra por primera vez queda como colaborador. Los encargados fijos están en `firebase-config.js` (`encargadosFijos`) **y** en `firestore.rules` (deben coincidir).
+Las personas se agregan desde la app (Historial → Equipo → Agregar persona). Quien se cree directo en Firebase entra como colaborador. Los encargados fijos están en `firebase-config.js` (`encargadosFijos`) **y** en `firestore.rules` (deben coincidir).
 
 ## Códigos de barras
 

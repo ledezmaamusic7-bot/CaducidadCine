@@ -12,6 +12,9 @@ service cloud.firestore {
     function perfil() {
       return /databases/$(database)/documents/usuarios/$(request.auth.uid);
     }
+    function activo() {
+      return dentro() && (!exists(perfil()) || get(perfil()).data.rol != 'baja');
+    }
     function jefe() {
       return dentro() && (
         request.auth.token.email in ['chawa@cine-cadereyta.app']
@@ -25,25 +28,25 @@ service cloud.firestore {
       allow update, delete: if jefe();
     }
     match /productos/{id} {
-      allow read: if dentro();
+      allow read: if activo();
       allow create, delete: if jefe();
       allow update: if jefe()
-        || (dentro() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['codigosBarras', 'actualizadoEn']));
+        || (activo() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['codigosBarras', 'actualizadoEn']));
     }
     match /lotes/{id} {
-      allow read, create, update: if dentro();
+      allow read, create, update: if activo();
       allow delete: if jefe();
     }
     match /stock/{id} {
-      allow read, update: if dentro();
+      allow read, update: if activo();
       allow create, delete: if jefe();
     }
     match /movimientos/{id} {
-      allow read, create: if dentro();
+      allow read, create: if activo();
       allow update, delete: if jefe();
     }
     match /importaciones/{id} {
-      allow read: if dentro();
+      allow read: if activo();
       allow write: if jefe();
     }
   }

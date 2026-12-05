@@ -1,6 +1,6 @@
 // Service worker: permite abrir la app sin internet.
 // Cambia VERSION cada vez que subas cambios para forzar la actualización.
-const VERSION = 'caducidades-v3';
+const VERSION = 'caducidades-v4';
 const APP = [
   './', './index.html', './styles.css', './manifest.webmanifest', './firebase-config.js',
   './app.js', './logic.js', './parser.js', './db.js', './pdfreader.js', './escaner.js', './etiquetas.js',
