@@ -61,5 +61,10 @@ service cloud.firestore {
       allow read: if activo();
       allow write: if jefe();
     }
+    // Conteos de faltantes y sobrantes (sistema contra real).
+    match /conteos/{id} {
+      allow read, create, update: if activo();
+      allow delete: if jefe();
+    }
   }
 }

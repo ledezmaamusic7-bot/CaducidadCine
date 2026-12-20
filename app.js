@@ -27,6 +27,8 @@ const E = {
   tipoMov: '',
   importacion: null,
   agregar: { codigo: '', ubicacion: 'PUNTOVENTA' },
+  conteo: { codigo: '', ubicacion: 'PUNTOVENTA', clave: '' },
+  conteoRango: 'hoy',
 };
 
 function toast(msg, tipo = '') {
@@ -731,7 +733,11 @@ async function alEscanear(cb, destino, ligarA) {
 
 function usarProductoEscaneado(p, destino) {
   cerrarDialogo();
-  if (destino === 'registrar' && $('#f-prod')) {
+  if (destino === 'conteo' && $('#c-prod')) {
+    $('#c-prod').value = etiquetaProd(p);
+    actualizarConteo();
+    $('#c-real').focus();
+  } else if (destino === 'registrar' && $('#f-prod')) {
     $('#f-prod').value = etiquetaProd(p);
     actualizarInfoProd();
     $('#f-cad').focus();
@@ -840,12 +846,174 @@ function mostrarResumenSiToca() {
   dialogoResumenDia();
 }
 
+// ------------------------------------------------------------ vista: FALTANTES (sistema contra real)
+const RANGOS_CONTEO = { hoy: 'Hoy', semana: 'Últimos 7 días', mes: 'Este mes', todos: 'Todos' };
+
+function vFaltantes() {
+  const us = ubicaciones();
+  return `
+  <section class="encabezado-vista"><h2>Faltantes</h2><button class="btn sec" data-accion="csv-conteos">Conteos (Excel)</button></section>
+  <div id="aviso-conteos"></div>
+  <form id="form-conteo" class="tarjeta form" autocomplete="off">
+    <label>Producto
+      <span class="con-boton"><input id="c-prod" list="dl-prod-c" placeholder="Escribe nombre o código" required value="${esc(E.conteo.codigo ? etiquetaProd(D.productos[E.conteo.codigo]) : '')}">${botonEscaner('conteo')}</span>
+      <datalist id="dl-prod-c"></datalist>
+    </label>
+    <label>Ubicación
+      <select id="c-ubic">${us.map((u) => `<option value="${esc(u.id)}" ${u.id === E.conteo.ubicacion ? 'selected' : ''}>${esc(u.nombre)}</option>`).join('')}</select>
+    </label>
+    <div class="fila">
+      <label>Cantidad en sistema
+        <input id="c-sis" type="number" step="any" min="0" inputmode="decimal" required>
+      </label>
+      <label>Cantidad real (contada)
+        <input id="c-real" type="number" step="any" min="0" inputmode="decimal" required>
+      </label>
+    </div>
+    <div id="c-info" class="info"></div>
+    <div id="c-res" class="conteo-res"></div>
+    <label>Nota (opcional)
+      <input id="c-nota" placeholder="Ej. caja dañada, se encontró en bodega…">
+    </label>
+    <button class="btn grande" type="submit">Guardar conteo</button>
+  </form>
+  <section class="encabezado-vista"><h3>Resultados</h3>
+    <select id="c-rango" class="mini-select">${Object.entries(RANGOS_CONTEO).map(([k, v]) => `<option value="${k}" ${E.conteoRango === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
+  </section>
+  <div id="conteos-kpis"></div>
+  <div id="conteos-lista"></div>
+  <section class="encabezado-vista"><h3>Por contar</h3></section>
+  <p class="ayuda">Lo que Vista marca en existencia en la ubicación elegida y que hoy no se ha contado. Toca uno para llenarlo.</p>
+  <div id="por-contar"></div>`;
+}
+
+function conteosEnRango() {
+  const hoy = L.hoyISO();
+  const desde = { hoy, semana: L.sumarDias(hoy, -6), mes: `${hoy.slice(0, 7)}-01`, todos: '' }[E.conteoRango] || '';
+  return (D.conteos || []).filter((c) => String(c.dia || '') >= desde);
+}
+
+function refrescarFaltantes() {
+  if (!$('#form-conteo')) return;
+  const prods = Object.values(D.productos).sort((a, b) => a.nombre.localeCompare(b.nombre));
+  $('#dl-prod-c').innerHTML = prods.map((p) => `<option value="${esc(etiquetaProd(p))}"></option>`).join('');
+  $('#aviso-conteos').innerHTML = D.conteosError
+    ? `<p class="aviso">${D.conteosError === 'permiso'
+      ? 'Para guardar conteos falta actualizar las reglas de Firestore (pídele al encargado que pegue las reglas nuevas en Firebase).'
+      : `No se pudieron cargar los conteos: ${esc(D.conteosError)}`}</p>`
+    : '';
+  actualizarConteo(false);
+
+  // Resultados
+  const lista = conteosEnRango();
+  const falt = lista.filter((c) => c.diferencia < 0);
+  const sobr = lista.filter((c) => c.diferencia > 0);
+  const cuad = lista.length - falt.length - sobr.length;
+  const suma = (arr) => arr.reduce((a, c) => a + (Number(c.importe) || 0), 0);
+  $('#conteos-kpis').innerHTML = `<div class="kpis">
+    <div class="kpi k-vencido"><span class="kpi-n">${falt.length}</span><span class="kpi-t">Con faltante</span>${falt.length ? `<span class="kpi-x">${L.formatoDinero(-suma(falt))}</span>` : ''}</div>
+    <div class="kpi k-ok"><span class="kpi-n">${sobr.length}</span><span class="kpi-t">Con sobrante</span>${sobr.length ? `<span class="kpi-x">${L.formatoDinero(suma(sobr))}</span>` : ''}</div>
+    <div class="kpi k-pend"><span class="kpi-n">${cuad}</span><span class="kpi-t">Cuadran</span></div>
+    <div class="kpi k-neutro"><span class="kpi-n">${L.formatoDinero(suma(lista))}</span><span class="kpi-t">Diferencia total</span></div>
+  </div>`;
+  const orden = [...lista].sort((a, b) => (Number(a.importe) || a.diferencia) - (Number(b.importe) || b.diferencia) || String(b.fecha).localeCompare(String(a.fecha)));
+  $('#conteos-lista').innerHTML = !lista.length
+    ? `<p class="vacio">Todavía no hay conteos ${E.conteoRango === 'hoy' ? 'de hoy' : 'en este periodo'}.</p>`
+    : `<div class="movs">${orden.map((c) => {
+      const p = D.productos[c.codigo];
+      const uom = p?.uom || c.uom;
+      const clase = c.diferencia < 0 ? 'falta' : c.diferencia > 0 ? 'sobra' : 'cuadra';
+      const txt = c.diferencia < 0 ? `Faltan ${L.formatoCantidad(-c.diferencia, uom)}` : c.diferencia > 0 ? `Sobran ${L.formatoCantidad(c.diferencia, uom)}` : 'Cuadra';
+      return `<div class="mov conteo c-${clase}">
+        <span class="mov-d"><b>${esc(p?.nombre || c.nombre || c.codigo)}</b><small>${esc(cortoUbic(c.ubicacion))} · sistema ${esc(L.formatoCantidad(c.sistema, uom))} · real ${esc(L.formatoCantidad(c.real, uom))}${c.nota ? ` · ${esc(c.nota)}` : ''}</small>
+          <small>${esc(c.usuario || '')} · ${esc(fechaHora(c.fecha))}${jefe() ? ` · <button type="button" class="link" data-accion="borrar-conteo" data-id="${esc(c.id)}">Borrar</button>` : ''}</small></span>
+        <span class="conteo-dif">${esc(txt)}${c.importe ? `<small>${esc(L.formatoDinero(c.importe))}</small>` : ''}</span>
+      </div>`;
+    }).join('')}</div>`;
+
+  // Por contar en la ubicación elegida
+  const ubic = $('#c-ubic').value;
+  const hoy = L.hoyISO();
+  const contados = new Set((D.conteos || []).filter((c) => c.dia === hoy && c.ubicacion === ubic).map((c) => c.codigo));
+  const faltan = D.stock
+    .filter((s) => s.ubicacion === ubic && Number(s.saldo) >= L.RESIDUO && !contados.has(s.codigo))
+    .map((s) => ({ s, p: D.productos[s.codigo] }))
+    .sort((a, b) => String(a.p?.nombre || a.s.codigo).localeCompare(String(b.p?.nombre || b.s.codigo)));
+  $('#por-contar').innerHTML = !D.stock.length
+    ? '<p class="vacio">Importa el reporte de Vista para ver la lista de lo que hay que contar. También puedes capturar la cantidad en sistema a mano.</p>'
+    : !faltan.length
+      ? `<p class="vacio">Ya se contó todo lo de ${esc(nomUbic(ubic))} hoy. 🎉</p>`
+      : `<div class="pend">${faltan.map(({ s, p }) => `<button class="pend-item" data-accion="contar" data-codigo="${esc(s.codigo)}">
+          <span><b>${esc(p?.nombre || s.codigo)}</b><small><span class="mono">${esc(s.codigo)}</span>${p?.categoria ? ` · ${esc(p.categoria)}` : ''}</small></span>
+          <span class="pend-n">${esc(L.formatoCantidad(s.saldo, p?.uom))}<small>en sistema</small></span>
+        </button>`).join('')}</div>`;
+}
+
+// Llena la cantidad en sistema con lo que marca Vista (si cambió el producto o la ubicación)
+// y muestra el faltante o sobrante en vivo.
+function actualizarConteo(rellenar = true) {
+  const box = $('#c-res');
+  if (!box) return;
+  const p = prodDesdeTexto($('#c-prod').value);
+  const ubic = $('#c-ubic').value;
+  const clave = p ? `${p.codigo}|${ubic}` : '';
+  const s = p ? stockDe(p.codigo, ubic) : null;
+  if (rellenar && clave !== E.conteo.clave) {
+    E.conteo.clave = clave;
+    if (p) {
+      E.conteo.codigo = p.codigo;
+      $('#c-sis').value = s ? L.r4(s.saldo) : '';
+    }
+  }
+  const hoy = L.hoyISO();
+  const previo = p && (D.conteos || []).find((c) => c.dia === hoy && c.ubicacion === ubic && c.codigo === p.codigo);
+  $('#c-info').innerHTML = p
+    ? `<span class="mono">${esc(p.codigo)}</span> · ${esc(p.uom || '')}${s ? ` · Vista marca <b>${esc(L.formatoCantidad(s.saldo, p.uom))}</b>` : ' · Sin dato de Vista en esta ubicación: escribe la cantidad en sistema.'}${previo ? ` · <span class="aviso">Ya se contó hoy (real ${esc(L.formatoCantidad(previo.real, p.uom))}); si guardas, se reemplaza.</span>` : ''}`
+    : '';
+  const sis = $('#c-sis').value;
+  const real = $('#c-real').value;
+  if (!p || sis === '' || real === '') { box.innerHTML = ''; box.className = 'conteo-res'; return; }
+  const d = L.diferenciaConteo(sis, real);
+  const imp = d * (Number(p.costo) || 0);
+  const dinero = p.costo ? ` <small>(${esc(L.formatoDinero(Math.abs(imp)))})</small>` : '';
+  box.className = `conteo-res ${d < 0 ? 'falta' : d > 0 ? 'sobra' : 'cuadra'}`;
+  box.innerHTML = d < 0 ? `Faltante: <b>${esc(L.formatoCantidad(-d, p.uom))}</b>${dinero}`
+    : d > 0 ? `Sobrante: <b>${esc(L.formatoCantidad(d, p.uom))}</b>${dinero}`
+      : '✅ Cuadra: no hay diferencia';
+}
+
+async function guardarConteo() {
+  const p = prodDesdeTexto($('#c-prod').value);
+  if (!p) return toast('Elige un producto de la lista (o créalo en Productos).', 'error');
+  const sisTxt = $('#c-sis').value;
+  const realTxt = $('#c-real').value;
+  const sistema = Number(sisTxt);
+  const real = Number(realTxt);
+  if (sisTxt === '' || !(sistema >= 0)) return toast('Escribe la cantidad en sistema.', 'error');
+  if (realTxt === '' || !(real >= 0)) return toast('Escribe la cantidad real que contaste.', 'error');
+  const ubicacion = $('#c-ubic').value;
+  const d = L.diferenciaConteo(sistema, real);
+  const ok = await guardar(L.opsConteo({ producto: p, ubicacion, sistema, real, nota: $('#c-nota').value.trim() }, store.usuario.nombre),
+    d < 0 ? `Guardado: faltan ${L.formatoCantidad(-d, p.uom)}` : d > 0 ? `Guardado: sobran ${L.formatoCantidad(d, p.uom)}` : 'Guardado: cuadra');
+  if (!ok) return;
+  E.conteo.ubicacion = ubicacion;
+  E.conteo.codigo = '';
+  E.conteo.clave = '';
+  $('#c-prod').value = '';
+  $('#c-sis').value = '';
+  $('#c-real').value = '';
+  $('#c-nota').value = '';
+  actualizarConteo(false);
+  $('#c-prod').focus();
+}
+
 // ------------------------------------------------------------ navegación y render
 const VISTAS = {
   inicio: { titulo: 'Inicio', icono: '⏱️', render: vInicio, refrescar: refrescarInicio },
   agregar: { titulo: 'Registrar', icono: '➕', render: vAgregar, refrescar: refrescarAgregar },
   productos: { titulo: 'Productos', icono: '📦', render: vProductos, refrescar: refrescarProductos },
   importar: { titulo: 'Importar', icono: '📄', render: vImportar, refrescar: refrescarImportar, soloJefe: true },
+  faltantes: { titulo: 'Faltantes', icono: '⚖️', render: vFaltantes, refrescar: refrescarFaltantes },
   historial: { titulo: 'Historial', icono: '🕘', render: vHistorial, refrescar: refrescarHistorial },
   equipo: { titulo: 'Equipo', icono: '👥', render: vEquipo, refrescar: refrescarEquipo, soloJefe: true },
 };
@@ -936,6 +1104,34 @@ const ACCIONES = {
     if (await guardar(ops, 'Código quitado')) setTimeout(() => dialogoProducto(d.codigo), 150);
   },
   'f-etiqueta': (d) => formEtiqueta(d.id),
+  contar: (d) => {
+    $('#c-prod').value = etiquetaProd(D.productos[d.codigo]) || d.codigo;
+    actualizarConteo();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    $('#c-real').focus();
+  },
+  'borrar-conteo': (d) => {
+    if (!jefe()) return toast(SOLO_JEFE, 'error');
+    const c = (D.conteos || []).find((x) => x.id === d.id);
+    if (!c) return;
+    dialogo(`<h3>Borrar conteo</h3>
+      <p>¿Borrar el conteo de <b>${esc(D.productos[c.codigo]?.nombre || c.nombre || c.codigo)}</b> (${esc(cortoUbic(c.ubicacion))}, ${esc(fechaHora(c.fecha))})?</p>
+      <div class="acciones">
+        <button type="button" class="btn sec" data-accion="cerrar">Cancelar</button>
+        <button type="button" class="btn rojo" data-accion="borrar-conteo-ok" data-id="${esc(c.id)}">Borrar</button>
+      </div>`);
+  },
+  'borrar-conteo-ok': async (d) => {
+    if (await guardar([{ op: 'delete', col: 'conteos', id: d.id }], 'Conteo borrado')) cerrarDialogo();
+  },
+  'csv-conteos': () => {
+    const filas = [['Fecha', 'Código', 'Producto', 'Ubicación', 'Unidad', 'En sistema', 'Real', 'Diferencia', 'Resultado', 'Costo unitario', 'Importe', 'Contó', 'Nota']];
+    for (const c of conteosEnRango()) {
+      const p = D.productos[c.codigo];
+      filas.push([c.fecha, c.codigo, p?.nombre || c.nombre || '', nomUbic(c.ubicacion), p?.uom || c.uom || '', c.sistema, c.real, c.diferencia, c.diferencia < 0 ? 'Faltante' : c.diferencia > 0 ? 'Sobrante' : 'Cuadra', c.costoUnitario || '', c.importe || '', c.usuario || '', c.nota || '']);
+    }
+    descargarCSV(`faltantes_${E.conteoRango}_${L.hoyISO()}.csv`, filas);
+  },
   restablecer: (d) => {
     if (!jefe()) return toast(SOLO_JEFE, 'error');
     const u = D.usuarios.find((x) => x.id === d.id);
@@ -975,6 +1171,7 @@ const ACCIONES = {
       <label class="switch"><input type="checkbox" name="col" value="lotes" checked> Lotes y fechas de caducidad</label>
       <label class="switch"><input type="checkbox" name="col" value="movimientos" checked> Historial de movimientos y mermas</label>
       <label class="switch"><input type="checkbox" name="col" value="stock,importaciones" checked> Existencias e importaciones de Vista</label>
+      <label class="switch"><input type="checkbox" name="col" value="conteos"> Conteos de faltantes y sobrantes</label>
       <label class="switch"><input type="checkbox" name="col" value="productos"> Productos y su configuración (días de aviso, presentaciones…)</label>
       <label><span>Escribe <b>BORRAR</b> para confirmar</span><input id="r-confirma" autocomplete="off" autocapitalize="characters"></label>
       <div class="acciones">
@@ -998,6 +1195,8 @@ document.addEventListener('input', (ev) => {
   if (t.id === 'buscar') { E.buscar = t.value; refrescarInicio(); }
   if (t.id === 'buscar-prod') { E.buscarProd = t.value; refrescarProductos(); }
   if (t.id === 'f-prod') actualizarInfoProd();
+  if (t.id === 'c-prod') actualizarConteo();
+  if (t.id === 'c-sis' || t.id === 'c-real') actualizarConteo(false);
   if (t.id === 'buscar-ligar') refrescarListaLigar();
   if (t.id === 's-cant' && $('#s-importe')) {
     const f = $('#form-salida');
@@ -1009,6 +1208,8 @@ document.addEventListener('change', (ev) => {
   const t = ev.target;
   if (t.id === 'solo-caducan') { E.soloCaducan = t.checked; refrescarProductos(); }
   if (t.id === 'f-ubic') actualizarInfoProd();
+  if (t.id === 'c-ubic') { E.conteo.ubicacion = t.value; actualizarConteo(); refrescarFaltantes(); }
+  if (t.id === 'c-rango') { E.conteoRango = t.value; refrescarFaltantes(); }
   if (t.id === 'tipo-mov') { E.tipoMov = t.value; refrescarHistorial(); }
   if (t.dataset.rol) {
     store.cambiarRol(t.dataset.rol, t.value)
@@ -1027,6 +1228,7 @@ document.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const usuario = store.usuario.nombre;
   if (f.id === 'form-prod') return guardarProducto(f);
+  if (f.id === 'form-conteo') return guardarConteo();
   if (f.id === 'form-restablecer') {
     if (!jefe()) return toast(SOLO_JEFE, 'error');
     const pass = $('#r-pass').value;
