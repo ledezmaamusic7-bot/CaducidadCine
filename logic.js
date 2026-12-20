@@ -473,3 +473,29 @@ export function textoResumen({ items, sucursal, ubicaciones }) {
   partes.push('\nRecuerda: PEPS, primero lo que caduca antes.');
   return partes.join('\n');
 }
+
+// ---------- Faltantes y sobrantes ----------
+/** Id fijo por día + ubicación + producto: si se vuelve a contar el mismo día, se reemplaza el conteo. */
+export const idConteo = (fecha, ubicacion, codigo) => `C_${fecha}_${ubicacion}_${codigo}`.replace(/[^\w-]/g, '_');
+
+/** Diferencia = real − sistema. Negativo = faltante, positivo = sobrante. */
+export function diferenciaConteo(sistema, real) {
+  const d = r4(Number(real) - Number(sistema));
+  return Math.abs(d) <= EPS ? 0 : d;
+}
+
+export function opsConteo({ producto, ubicacion, sistema, real, nota = '' }, usuario) {
+  const ahora = new Date();
+  const dia = hoyISO(ahora);
+  const id = idConteo(dia, ubicacion, producto.codigo);
+  const diferencia = diferenciaConteo(sistema, real);
+  const costo = Number(producto.costo) || 0;
+  return [{
+    op: 'set', col: 'conteos', id,
+    data: {
+      id, dia, codigo: producto.codigo, nombre: producto.nombre, uom: producto.uom || '', ubicacion,
+      sistema: r4(sistema), real: r4(real), diferencia, costoUnitario: costo, importe: r4(diferencia * costo),
+      nota, usuario, fecha: ahora.toISOString(),
+    },
+  }];
+}

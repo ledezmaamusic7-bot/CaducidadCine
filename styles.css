@@ -305,3 +305,24 @@ fieldset[disabled] { opacity: .65; }
   .etq-pie { margin-top: auto; font-size: 6.5pt; color: #333; }
 }
 #equipo { margin-bottom: 14px; }
+
+/* ---------- faltantes / sobrantes ---------- */
+.k-ok { background: var(--ok-bg); color: var(--ok); }
+.k-neutro { background: var(--tarjeta); color: var(--texto); }
+.k-neutro .kpi-n { font-size: 1.25rem; }
+.conteo-res { border-radius: 10px; padding: 12px; margin: 0 0 12px; font-size: 1.05rem; font-weight: 600; }
+.conteo-res:empty { display: none; }
+.conteo-res.falta { background: var(--vencido-bg); color: var(--vencido); }
+.conteo-res.sobra { background: var(--ok-bg); color: var(--ok); }
+.conteo-res.cuadra { background: var(--pend-bg); color: var(--pend); }
+.conteo-res small { font-weight: 400; }
+.mov.conteo { grid-template-columns: 1fr auto; border-left: 5px solid var(--linea); }
+.mov.c-falta { border-left-color: var(--vencido); }
+.mov.c-sobra { border-left-color: var(--ok); }
+.mov.c-cuadra { border-left-color: var(--pend); }
+.conteo-dif { text-align: right; font-weight: 700; white-space: nowrap; }
+.c-falta .conteo-dif { color: var(--vencido); }
+.c-sobra .conteo-dif { color: var(--ok); }
+.c-cuadra .conteo-dif { color: var(--pend); }
+.mini-select { padding: 8px 10px; border: 1px solid var(--linea); border-radius: 10px; background: var(--tarjeta); margin-top: 12px; }
+@media (max-width: 420px) { .nav button { font-size: .6rem; } }

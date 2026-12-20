@@ -5,7 +5,7 @@ import * as cfg from './firebase-config.js';
 
 const FB = 'https://www.gstatic.com/firebasejs/10.12.2';
 const LOTE_MAX = 450; // Firestore permite 500 escrituras por lote
-const COLECCIONES = ['productos', 'lotes', 'stock', 'movimientos', 'importaciones'];
+const COLECCIONES = ['productos', 'lotes', 'stock', 'movimientos', 'importaciones', 'conteos'];
 
 export const config = {
   firebase: cfg.firebaseConfig,
@@ -36,7 +36,7 @@ const nombreDe = (email) => String(email || '').split('@')[0];
 export const esEncargadoFijo = (email) => config.encargados.includes(nombreDe(email).toLowerCase());
 
 function base() {
-  const datos = { productos: {}, lotes: [], stock: [], movimientos: [], importaciones: [], usuarios: [], listo: false };
+  const datos = { productos: {}, lotes: [], stock: [], movimientos: [], importaciones: [], conteos: [], conteosError: '', usuarios: [], listo: false };
   const subs = new Set();
   let t = null;
   const notificar = () => {
@@ -64,6 +64,7 @@ function crearStoreLocal() {
     b.datos.stock = Object.values(db.stock);
     b.datos.movimientos = Object.values(db.movimientos).sort(porFechaDesc).slice(0, 400);
     b.datos.importaciones = Object.values(db.importaciones).sort(porFechaDesc).slice(0, 30);
+    b.datos.conteos = Object.values(db.conteos).sort(porFechaDesc).slice(0, 1000);
     b.datos.usuarios = [{ id: 'local', nombre: 'Modo prueba', rol: 'encargado' }];
     b.datos.listo = true;
     b.notificar();
@@ -91,9 +92,10 @@ function crearStoreLocal() {
     async ejecutar(ops) {
       for (const o of ops) {
         const col = (db[o.col] ||= {});
-        const data = limpio(o.data);
+        const data = o.op === 'delete' ? null : limpio(o.data);
         if (o.op === 'set') col[o.id] = o.merge ? { ...(col[o.id] || {}), ...data, id: o.id } : { ...data, id: o.id };
         else if (o.op === 'update' && col[o.id]) Object.assign(col[o.id], data);
+        else if (o.op === 'delete') delete col[o.id];
       }
       try {
         localStorage.setItem(KEY, JSON.stringify(db));
@@ -159,6 +161,17 @@ async function crearStoreNube() {
       b.datos.importaciones = docs(s);
       b.notificar();
     }, alError));
+    // Conteos de faltantes/sobrantes. Si las reglas de Firestore aún no los permiten,
+    // solo se avisa en su pestaña (el resto de la app sigue igual).
+    escuchas.push(fs.onSnapshot(fs.query(fs.collection(db, 'conteos'), fs.orderBy('fecha', 'desc'), fs.limit(1000)), (s) => {
+      b.datos.conteos = docs(s);
+      b.datos.conteosError = '';
+      b.notificar();
+    }, (e) => {
+      console.warn('conteos', e);
+      b.datos.conteosError = /permission/i.test(e.code || e.message) ? 'permiso' : (e.message || String(e));
+      b.notificar();
+    }));
     escuchas.push(fs.onSnapshot(fs.collection(db, 'usuarios'), (s) => {
       b.datos.usuarios = docs(s);
       const yo = b.datos.usuarios.find((u) => u.id === store.usuario?.uid);
@@ -320,6 +333,7 @@ async function crearStoreNube() {
         for (const o of ops.slice(i, i + LOTE_MAX)) {
           const ref = fs.doc(db, o.col, o.id);
           if (o.op === 'set') batch.set(ref, limpio(o.data), o.merge ? { merge: true } : {});
+          else if (o.op === 'delete') batch.delete(ref);
           else batch.update(ref, limpio(o.data));
         }
         commits.push(batch.commit());
